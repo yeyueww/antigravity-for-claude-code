@@ -4,19 +4,34 @@
 # Verifies the agy CLI is installed + authenticated and the plugin is wired up.
 #
 set -uo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/.." && pwd)"
+_src="$0"; _i=0
+while [ -L "$_src" ] && [ "$_i" -lt 40 ]; do
+  _i=$((_i + 1))
+  _dir="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+  _src="$(readlink -- "$_src")" || exit 1
+  case "$_src" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) _src="$_dir/$_src" ;; esac
+done
+if [ -L "$_src" ]; then
+  echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+  exit 1
+fi
+HERE="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+ROOT="$(CDPATH='' cd -P -- "$HERE/.." && pwd)" || exit 1
+unset _src _dir _i
 ok()   { printf '  ✓ %s\n' "$*"; }
 bad()  { printf '  ✗ %s\n' "$*"; FAIL=1; }
 warn() { printf '  ⚠ %s\n' "$*"; }   # advisory; does NOT fail the check
 info() { printf '    %s\n' "$*"; }
 FAIL=0
+MODELS=""
 
 # Claude Code injects userConfig options as CLAUDE_PLUGIN_OPTION_* into HOOKS only,
 # never into Bash-tool subshells (#101). Load them from settings.json when unset.
 # shellcheck source=lib/plugin-options.sh
 . "$HERE/lib/plugin-options.sh"
 load_plugin_options
+# shellcheck source=lib/auth-check.sh
+. "$HERE/lib/auth-check.sh"
 
 # Portable <mtime>:<size> signature following symlinks (GNU coreutils stat, else BSD stat).
 file_stat_sig() {
@@ -59,16 +74,17 @@ tier_cache_file() {
 }
 
 tier_cache_key() {
-  local bin app oauth_present="0"
+  local bin app oauth_present="0" gw_env=""
   bin="$(command -v agy 2>/dev/null || true)"
   app="$HOME/.gemini/antigravity-cli"
   [ -s "$app/antigravity-oauth-token" ] && oauth_present="1"
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  gw_env="${AGY_LLM_GATEWAY_URL:-${AGY_GATEWAY_URL:-}}"
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     "$bin" "$(file_stat_sig "$bin")" \
     "$oauth_present" \
     "$(file_content_sig "$app/settings.json")" \
     "$(file_content_sig "$app/cache/onboarding.json")" \
-    "${AGY_ADC_AUTH:-}" "${GEMINI_API_KEY:+1}" \
+    "${AGY_ADC_AUTH:-}" "${GEMINI_API_KEY:+1}" "${gw_env:+1}" \
     "${GOOGLE_CLOUD_PROJECT:-}" "${GOOGLE_CLOUD_LOCATION:-}" | tr '\t\r\n' '   '
 }
 
@@ -158,7 +174,7 @@ first_present_fallback() {
     flash-lo)
       cands=("Gemini 3.8 Flash (Low)" "Gemini 3.5 Flash Lite" "Gemini 3.7 Flash (Low)" "Gemini 3.1 Flash Lite") ;;
     pro)
-      cands=("Gemini 4 Argon (High)" "Gemini 3.1 Pro" "Gemini 3.1 Pro (High)" "Gemini 3.1 Pro (Low)" "Gemini 4 Hydrogen (High)" "Gemini 3.8 Flash (High)") ;;
+      cands=("Gemini 4 Carbon (High)" "Gemini 4 Argon (High)" "Gemini 3.1 Pro" "Gemini 3.1 Pro (High)" "Gemini 3.1 Pro (Low)" "Gemini 4 Hydrogen (High)" "Gemini 3.8 Flash (High)") ;;
   esac
   for cand in "${cands[@]:-}"; do
     [ -n "$cand" ] || continue
@@ -173,7 +189,7 @@ first_present_fallback() {
 # Suggest up to 3 candidate models from $MODELS when a tier model is missing (#102, #104).
 # Ranks direct substring matches (either $n contains $want, e.g. "Gemini 4 Argon" ->
 # "Gemini 4 Argon (High)", or $want contains the normalized display name, e.g.
-# "Gemini 3.1 Pro (High)" -> "Gemini 3.1 Pro") AHEAD of generic family matches (carbon/argon/pro
+# "Gemini 3.1 Pro (High)" -> "Gemini 3.1 Pro") AHEAD of generic family matches (neon/carbon/argon/pro
 # or hydrogen/flash) across the entire model list, so earlier family rows never bury a direct match
 # that appears later in `agy models`. Specialist orchestrator/coordinator entries are
 # skipped on generic family matches.
@@ -181,7 +197,7 @@ suggest_models() {
   local want line first first_lc rest disp n nd fam="flash"
   local direct=() family=() picked=() item
   want="$(norm_model "$1")"
-  case "$want" in *carbon*|*argon*|*pro*|*opus*|*sonnet*) fam="pro" ;; esac
+  case "$want" in *neon*|*carbon*|*argon*|*pro*|*opus*|*sonnet*) fam="pro" ;; esac
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
@@ -203,7 +219,7 @@ suggest_models() {
       direct+=("$disp")
     else
       case "$n" in *orchestrator*|*coordinator*) continue ;; esac
-      if [ "$fam" = "pro" ] && case "$n" in *carbon*|*argon*|*pro*|*opus*|*sonnet*) true ;; *) false ;; esac; then
+      if [ "$fam" = "pro" ] && case "$n" in *neon*|*carbon*|*argon*|*pro*|*opus*|*sonnet*) true ;; *) false ;; esac; then
         family+=("$disp")
       elif [ "$fam" = "flash" ] && case "$n" in *hydrogen*|*flash*) true ;; *) false ;; esac; then
         family+=("$disp")
@@ -320,17 +336,26 @@ except Exception:
 gw = d.get("gateway") or {}
 ac = d.get("agentControls") or {}
 pr = d.get("proxy") or {}
+pc = d.get("pluginControls") or {}
 parts = []
 if isinstance(gw, dict) and gw.get("url"):
     parts.append("gateway=" + str(gw.get("url")))
 if isinstance(ac, dict) and ac.get("permissionPreset"):
     parts.append("permissionPreset=" + str(ac.get("permissionPreset")))
+if isinstance(pc, dict) and pc.get("pluginsDisabled") is True:
+    parts.append("pluginsDisabled=true")
+if isinstance(pc, dict) and pc.get("marketplaceDisabled") is True:
+    parts.append("marketplaceDisabled=true")
 suffix = (" (" + ", ".join(parts) + ")") if parts else ""
 print("info\tMDM policy active: " + path + suffix)
 if isinstance(gw, dict) and gw.get("url") and gw.get("routeWebFetch") is True:
     addr = str((pr.get("address") if isinstance(pr, dict) else "") or "").strip()
     if not addr:
         print("warn\tadmin_settings.json sets gateway.routeWebFetch=true without proxy.address — agy 1.5.8+ disables URL reads (read_url_content) fail-closed")
+if isinstance(pc, dict) and pc.get("pluginsDisabled") is True:
+    print("warn\tadmin_settings.json sets pluginControls.pluginsDisabled=true — user, workspace, and marketplace plugins (and agy plugin import) are disabled; built-in plugins stay active on agy 1.5.16+")
+elif isinstance(pc, dict) and pc.get("marketplaceDisabled") is True:
+    print("info\tadmin_settings.json sets pluginControls.marketplaceDisabled=true — marketplace installs are disabled by enterprise policy")
 ' "$p" 2>/dev/null
 }
 
@@ -411,7 +436,11 @@ allow_rules() {
     *)
       if ! ver_lt "$AGY_VER" 1.1.12; then
         local resolved
-        resolved="$(agy_guard 20 -p /permissions 2>/dev/null)"
+        # Prevent Git Bash / MSYS2 from rewriting `-p /permissions` into a Windows path (#131).
+        resolved="$(
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+          agy_guard 20 -p /permissions 2>/dev/null
+        )"
         if [ -n "$resolved" ]; then
           printf '%s\n' "$resolved" | awk -F'\t' '$2 == "allow" && $3 != "" { print $3 }'
           return 0
@@ -541,7 +570,7 @@ if command -v agy >/dev/null 2>&1; then
     # plan fallbacks; pinned against agy-delegate.sh in tests/run-tests.sh).
     FLASH="${CLAUDE_PLUGIN_OPTION_TIER_FLASH:-Gemini 4 Hydrogen (High)}"
     FLASH_LO="${CLAUDE_PLUGIN_OPTION_TIER_FLASH_LO:-Gemini 4 Hydrogen (Low)}"
-    PRO="${CLAUDE_PLUGIN_OPTION_TIER_PRO:-Gemini 4 Carbon (High)}"
+    PRO="${CLAUDE_PLUGIN_OPTION_TIER_PRO:-Gemini 4 Neon (High)}"
     check_tier_slot "flash"    "$FLASH"    "${CLAUDE_PLUGIN_OPTION_TIER_FLASH:-}"
     PROBE_M="${LAST_EFFECTIVE_TIER_MODEL:-$FLASH}"
     check_tier_slot "flash-lo" "$FLASH_LO" "${CLAUDE_PLUGIN_OPTION_TIER_FLASH_LO:-}"
@@ -555,7 +584,11 @@ if command -v agy >/dev/null 2>&1; then
       ''|*[!0-9.]*) : ;;
       *)
         if ! ver_lt "$AGY_VER" 1.1.11; then
-          RAW_EFF="$(agy_guard 20 --model "$PROBE_M" -p /model 2>/dev/null | head -1)"
+          # Prevent Git Bash / MSYS2 from rewriting `-p /model` to `C:/Program Files/Git/model` (#131).
+          RAW_EFF="$(
+            export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+            agy_guard 20 --model "$PROBE_M" -p /model 2>/dev/null | head -1
+          )"
           EFF="$(printf '%s\n' "$RAW_EFF" | cut -f1)"
           EFF_DISP="$(printf '%s\n' "$RAW_EFF" | cut -s -f2)"
           EFF_N="$(norm_model "$EFF")"
@@ -577,34 +610,85 @@ if command -v agy >/dev/null 2>&1; then
   elif [ "$AGY_TIMED_OUT" -eq 0 ]; then
     # Empty WITHOUT a timeout kill: genuinely no models -> auth/network is the likely cause.
     bad "agy could not list models (not authenticated, or no network)"
-    info "fix: authenticate agy (run \`agy\` interactively, or \`agy acp --login\` over SSH/headless) and check GCP access"
+    info "fix: sign in via \`agy\` (personal OAuth or '2. Use a Google Cloud project' for Workspace/Vertex billing, or \`agy acp --login\` over SSH/headless; on macOS SSH, agy 1.5.16+ reuses an unlocked login Keychain and falls back to file-stored OAuth when locked), set AGY_ADC_AUTH=true, or configure {\"modelProvider\":\"gemini\"} + GEMINI_API_KEY"
     info "if agy works interactively but is empty here, suspect a headless/no-TTY hang instead (see above)"
   fi
 fi
 
-# 3. agy GCP & auth-route config
+# 3. agy Google Cloud & auth-route diagnostics (plus optional AGY_BLOCK_CONSUMER_OAUTH=1 policy)
 SETTINGS="$HOME/.gemini/antigravity-cli/settings.json"
+MPROV=""
 if [ -f "$SETTINGS" ]; then
   PROJ="$(sed -n 's/.*"project"[: ]*"\([^"]*\)".*/\1/p' "$SETTINGS" | head -1)"
   LOC="$(sed -n 's/.*"location"[: ]*"\([^"]*\)".*/\1/p' "$SETTINGS" | head -1)"
   MPROV="$(sed -n 's/.*"modelProvider"[: ]*"\([^"]*\)".*/\1/p' "$SETTINGS" | head -1)"
   ok "agy settings: ${SETTINGS/#$HOME/~}"
   [ -n "$PROJ" ] && info "GCP project: $PROJ   location: ${LOC:-?}"
-  if [ "$MPROV" = "gemini" ]; then
-    if [ -n "${GEMINI_API_KEY:-}" ]; then
-      info "auth route: Gemini API key (modelProvider=gemini, GEMINI_API_KEY set)"
-    else
-      warn "settings.json sets modelProvider=\"gemini\", but GEMINI_API_KEY is not set in this environment"
-      info "fix: export GEMINI_API_KEY=... (agy exits non-zero without it when modelProvider is gemini)"
-    fi
-  fi
 else
   info "no agy settings.json yet (${SETTINGS/#$HOME/~})"
 fi
-case "$(printf '%s' "${AGY_ADC_AUTH:-}" | tr '[:upper:]' '[:lower:]')" in
-  true|1|yes) info "auth route: Vertex AI Application Default Credentials (AGY_ADC_AUTH=${AGY_ADC_AUTH})" ;;
+AUTH_LINE="$(agy_detect_auth_route "" 2>/dev/null || true)"
+AUTH_ROUTE=""; AUTH_CONF=""; AUTH_SRC=""
+IFS=$'\t' read -r AUTH_ROUTE AUTH_CONF AUTH_SRC <<EOF
+$AUTH_LINE
+EOF
+case "$AUTH_ROUTE" in
+  gateway)
+    ok "auth route: Enterprise LLM Gateway ($AUTH_SRC)" ;;
+  adc)
+    ok "auth route: Vertex AI Application Default Credentials (AGY_ADC_AUTH=${AGY_ADC_AUTH})" ;;
+  gemini_api_key)
+    if [ -n "${GEMINI_API_KEY:-}" ]; then
+      ok "auth route: Gemini API key (modelProvider=gemini, GEMINI_API_KEY set)"
+    else
+      warn "settings.json sets modelProvider=\"gemini\", but GEMINI_API_KEY is not set in this environment"
+      info "fix: export GEMINI_API_KEY=... (agy exits non-zero without it when modelProvider is gemini)"
+    fi ;;
+  gcp)
+    ok "auth route: Google Cloud OAuth ($AUTH_SRC)" ;;
+  wif)
+    ok "auth route: Workload Identity Federation ($AUTH_SRC)" ;;
+  consumer)
+    if [ "$AUTH_CONF" = "high" ]; then
+      if [ -n "$MODELS" ] || [ "$AUTH_SRC" = "oauth_token_file" ]; then
+        if agy_env_truthy "${AGY_BLOCK_CONSUMER_OAUTH:-}"; then
+          if agy_env_truthy "${AGY_ALLOW_CONSUMER_OAUTH:-}"; then
+            warn "auth route: Consumer OAuth detected ($AUTH_SRC) — AGY_BLOCK_CONSUMER_OAUTH policy overridden by AGY_ALLOW_CONSUMER_OAUTH=${AGY_ALLOW_CONSUMER_OAUTH}"
+            info "unmodified agy -p is permitted under updated Antigravity Terms; unset AGY_BLOCK_CONSUMER_OAUTH if the policy is not needed, or switch to '2. Use a Google Cloud project' / AGY_ADC_AUTH=true"
+          else
+            bad "auth route: Consumer OAuth detected ($AUTH_SRC) — blocked by AGY_BLOCK_CONSUMER_OAUTH=${AGY_BLOCK_CONSUMER_OAUTH} policy"
+            info "AGY_BLOCK_CONSUMER_OAUTH (1|true|on) requires Google Cloud, Vertex AI ADC, Gemini API key, or Enterprise Gateway authentication"
+            info "fix: switch to '2. Use a Google Cloud project' (PayGo / Gemini Enterprise), export AGY_ADC_AUTH=true, set {\"modelProvider\":\"gemini\"} + GEMINI_API_KEY, or unset AGY_BLOCK_CONSUMER_OAUTH"
+          fi
+        else
+          ok "auth route: consumer OAuth ($AUTH_SRC; permitted for unmodified agy -p under updated Antigravity Terms)"
+          info "Google Workspace users wanting Gemini 4 / Vertex billing should still use '2. Use a Google Cloud project' or AGY_ADC_AUTH=true; set AGY_BLOCK_CONSUMER_OAUTH=1 to require Google Cloud / API-key auth"
+        fi
+      else
+        info "prior Consumer OAuth onboarding history found ($AUTH_SRC), but agy is not currently authenticated — sign in via \`agy\` (Google Workspace users wanting Gemini 4 / Vertex billing should choose '2. Use a Google Cloud project')"
+      fi
+    fi ;;
+  unknown_oauth)
+    if agy_env_truthy "${AGY_BLOCK_CONSUMER_OAUTH:-}" && ! agy_env_truthy "${AGY_ALLOW_CONSUMER_OAUTH:-}"; then
+      warn "auth route: OAuth login detected ($AUTH_SRC), but consumer vs. Google Cloud auth method could not be determined while AGY_BLOCK_CONSUMER_OAUTH=${AGY_BLOCK_CONSUMER_OAUTH} is active"
+      info "delegations will not block on ambiguous state; verify you signed in via '2. Use a Google Cloud project' (PayGo / Gemini Enterprise), AGY_ADC_AUTH=true, or {\"modelProvider\":\"gemini\"} + GEMINI_API_KEY"
+    else
+      ok "auth route: OAuth login ($AUTH_SRC; mixed consumer/Google Cloud onboarding history)"
+    fi ;;
 esac
-[ -n "${AGY_GATEWAY_URL:-}" ] && info "auth route: Enterprise LLM Gateway (AGY_GATEWAY_URL=${AGY_GATEWAY_URL})"
+if [ -n "${GEMINI_API_KEY:-}" ] && [ "$AUTH_ROUTE" != "gemini_api_key" ] && [ "$MPROV" != "gemini" ]; then
+  warn "GEMINI_API_KEY is set, but ${SETTINGS/#$HOME/~} does not set \"modelProvider\": \"gemini\""
+  info "agy ignores GEMINI_API_KEY on its own (https://antigravity.google/docs/install) — add {\"modelProvider\": \"gemini\"} to settings.json to route via API key"
+fi
+if [ -n "${AGY_ADC_AUTH:-}" ] && [ "$AUTH_ROUTE" != "adc" ] && [ "$AUTH_ROUTE" != "gateway" ]; then
+  adc_lc="$(printf '%s' "$AGY_ADC_AUTH" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  case "$adc_lc" in
+    ''|false|0|off|no) ;;
+    *)
+      warn "AGY_ADC_AUTH='${AGY_ADC_AUTH}' is not recognized by agy (accepted values: true, 1, on — not 'yes')"
+      info "fix: export AGY_ADC_AUTH=true" ;;
+  esac
+fi
 if MDM_OUT="$(inspect_admin_settings)"; then
   while IFS=$'\t' read -r mkind mmsg; do
     [ -n "$mmsg" ] || continue

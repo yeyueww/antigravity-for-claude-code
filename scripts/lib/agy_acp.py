@@ -70,13 +70,38 @@ def norm(s):
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
+_DUR_UNITS = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "\u00b5s": 1e-6,
+    "\u03bcs": 1e-6,
+    "ms": 1e-3,
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+}
+_DUR_TOKEN = re.compile(
+    r"(\d+(?:\.\d+)?|\.\d+)(" + "|".join(sorted(_DUR_UNITS, key=len, reverse=True)) + r")"
+)
+
+
 def parse_duration(d):
-    """'5m' / '300s' / '1h' / '300' -> seconds (float). 0 = unbounded."""
-    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*$", str(d or ""))
-    if not m:
-        raise ValueError("invalid --timeout %r (use e.g. 300s, 5m, 1h, or 0)" % d)
-    n = float(m.group(1))
-    return n * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+    """Go duration or bare seconds ('5m', '1h30m', '500ms', '300') -> seconds (float). 0 = unbounded."""
+    s = str(d or "").strip()
+    if not s:
+        raise ValueError("invalid --timeout %r (use e.g. 300s, 5m, 1h30m, or 0)" % d)
+    if re.match(r"^\d+(?:\.\d+)?$", s):
+        return float(s)
+    pos = 0
+    total = 0.0
+    for m in _DUR_TOKEN.finditer(s):
+        if m.start() != pos:
+            break
+        total += float(m.group(1)) * _DUR_UNITS[m.group(2)]
+        pos = m.end()
+    if pos != len(s):
+        raise ValueError("invalid --timeout %r (use e.g. 300s, 5m, 1h30m, or 0)" % d)
+    return total
 
 
 class Envelope(object):

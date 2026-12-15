@@ -45,18 +45,34 @@
 #
 # Exit codes: 0 verified | 1 usage/refused | 2 executor failed and nothing verified |
 #             4 verification still failing after the fix-ups | 6 a named test file was modified |
-#             10 quota | 11 auth | 12 executor timeout (and verification failed) | 13 agy missing |
-#             14 model unavailable | 15 permission denied
+#             10 quota / prepaid balance | 11 auth / policy blocked (AGY_BLOCK_CONSUMER_OAUTH=1) / ToS 403 |
+#             12 executor timeout (and verification failed) | 13 agy missing |
+#             14 model unavailable | 15 permission denied | 16 cli flag/option error
 #
 # AGY_USAGE / AGY_SIGNAL lines from every delegation pass through on stderr (and into
 # $AGY_USAGE_LOG when set), so `measure-session.py` prices a hand-off like any delegation.
 
 set -u
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"; _i=0
+while [ -L "$_src" ] && [ "$_i" -lt 40 ]; do
+  _i=$((_i + 1))
+  _dir="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+  _src="$(readlink -- "$_src")" || exit 1
+  case "$_src" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) _src="$_dir/$_src" ;; esac
+done
+if [ -L "$_src" ]; then
+  echo "$(basename -- "${BASH_SOURCE[0]}"): too many levels of symbolic links: ${BASH_SOURCE[0]}" >&2
+  exit 1
+fi
+HERE="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+SELF="$HERE/$(basename -- "$_src")"
+unset _src _dir _i
 DELEGATE="${AGY_DELEGATE_BIN:-$HERE/agy-delegate.sh}"
 REG="${ANTIGRAVITY_JOBS:-$HOME/.antigravity-jobs}"
+# shellcheck source=lib/auth-check.sh
+. "$HERE/lib/auth-check.sh"
 
-usage() { sed -n '/^# Usage:/,/^# Exit codes/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed '$d'; }
+usage() { sed -n '/^# Usage:/,/^# Exit codes/p' "$SELF" | sed 's/^# \{0,1\}//' | sed '$d'; }
 die() { echo "agy-handoff: $*" >&2; exit 1; }
 
 DIR="."; TIER="flash"; EFFORT=""; MODEL=""; TIMEOUT="120m"; FIX_TIMEOUT="60m"; VERIFY=""; VERIFY_TIMEOUT=1800
@@ -66,9 +82,32 @@ need() {
   [ $# -ge 2 ] || die "option $1 needs a value"
   case "$2" in -*) die "option $1 needs a value, got '$2'" ;; esac
 }
+on_windows_native() {
+  case "${OSTYPE:-}" in msys*|cygwin*|win32*) return 0 ;; esac
+  [ -n "${MSYSTEM:-}" ] && return 0
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
+  return 1
+}
+reject_unc_or_device_path() {
+  local flag="$1" p="$2"
+  case "$p" in
+    '\\'*)  die "option $flag rejects UNC or Win32 device path: $p" ;;
+    '\??'*) die "option $flag rejects NT object path: $p" ;;
+    '/??'*) die "option $flag rejects NT object path: $p" ;;
+    '//'*)
+      case "$p" in
+        '///'*) ;;
+        *)
+          if on_windows_native; then
+            die "option $flag rejects UNC path: $p"
+          fi ;;
+      esac ;;
+  esac
+}
 while [ $# -gt 0 ]; do
   case "$1" in
     -d|--dir) need "$@"; DIR="$2"; shift 2 ;;
+    --dir=*) DIR="${1#*=}"; [ -n "$DIR" ] || die "option --dir needs a value"; shift ;;
     -t|--tier) need "$@"; TIER="$2"; shift 2 ;;
     -e|--effort) need "$@"; EFFORT="$2"; shift 2 ;;
     -m|--model) need "$@"; MODEL="$2"; shift 2 ;;
@@ -94,6 +133,7 @@ done
 printf '%s' "$REQ" | grep -q '[^[:space:]]' || { usage >&2; exit 1; }
 case "$FIXUPS" in ''|*[!0-9]*) die "--fixups must be a number" ;; esac
 case "$VERIFY_TIMEOUT" in ''|*[!0-9]*) die "--verify-timeout must be seconds" ;; esac
+reject_unc_or_device_path "--dir" "$DIR"
 [ -d "$DIR" ] || die "no such directory: $DIR"
 DIR="$(cd "$DIR" && pwd -P)"
 HOME_P="$(cd "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
@@ -162,6 +202,9 @@ if [ "$PRINT" = "1" ]; then
   exit 0
 fi
 
+# ---- optional pre-flight Consumer OAuth policy guard (before --background and agy --new-project) ---
+agy_guard_consumer_oauth "agy-handoff" "" "${MODEL:-}" || exit $?
+
 # ---- background: detach as an agy-job so status/result work unchanged --------------------------
 if [ "$BACKGROUND" = "1" ]; then
   id="$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}"; jd="$REG/$id"; mkdir -p "$jd"
@@ -174,7 +217,7 @@ if [ "$BACKGROUND" = "1" ]; then
     case "$a" in -) continue ;; *) clean+=("$a") ;; esac
   done
   (
-    nohup "${BASH_SOURCE[0]}" ${clean[@]+"${clean[@]}"} - < "$jd/requirement" >"$jd/out" 2>"$jd/err"
+    nohup "$SELF" ${clean[@]+"${clean[@]}"} - < "$jd/requirement" >"$jd/out" 2>"$jd/err"
     rc=$?; tmp="$jd/.claim.$$.$RANDOM"
     if printf 'rc:%s\n' "$rc" > "$tmp" 2>/dev/null && { ln "$tmp" "$jd/final" 2>/dev/null || { [ ! -e "$jd/final" ] && ( set -C; printf 'rc:%s\n' "$rc" > "$jd/final" ) 2>/dev/null; }; }; then
       printf '%s\n' "$rc" > "$jd/rc.tmp" && mv -f "$jd/rc.tmp" "$jd/rc"
@@ -221,7 +264,8 @@ tail_for_prompt() { tail -n 150 "$1" | cut -c1-400 | head -c 12000; }
 
 # ---- register the repository with agy (zero-turn probe) -----------------------------------
 if [ "$NEW_PROJECT" != "off" ] && command -v agy >/dev/null 2>&1; then
-  ( cd "$DIR" && agy --new-project --output-format json -p /model </dev/null >/dev/null 2>&1 ) || true
+  # Prevent Git Bash / MSYS2 from rewriting `-p /model` to `C:/Program Files/Git/model` (#131).
+  ( cd "$DIR" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' agy --new-project --output-format json -p /model </dev/null >/dev/null 2>&1 ) || true
 fi
 
 # ---- step 1: the whole task ----------------------------------------------------------
@@ -230,7 +274,7 @@ delegate "$PROMPT1" "$TIMEOUT" "$LAST_OUT"; RC1=$?
 DELEGATIONS=$((DELEGATIONS+1))
 [ "$RC1" -eq 12 ] && TIMED_OUT=1
 case "$RC1" in
-  10|11|13|14|15)
+  1|10|11|13|14|15|16)
     echo "agy-handoff: executor unavailable (agy-delegate exit $RC1); nothing verified" >&2
     [ "$RC1" -eq 15 ] && echo "agy-handoff:   policy_blocked despite --yolo (enterprise admin policy or permissions.deny)" >&2
     exit "$RC1" ;;
@@ -259,7 +303,7 @@ $CONTRACT"
     DELEGATIONS=$((DELEGATIONS+1))
     [ "$RCF" -eq 12 ] && TIMED_OUT=1
     case "$RCF" in
-      10|11|13|14|15)
+      1|10|11|13|14|15|16)
         echo "agy-handoff: executor unavailable during fix-up (exit $RCF)" >&2
         [ "$RCF" -eq 15 ] && echo "agy-handoff:   policy_blocked despite --yolo (enterprise admin policy or permissions.deny)" >&2
         exit "$RCF" ;;

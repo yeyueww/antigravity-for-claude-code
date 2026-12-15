@@ -13,9 +13,15 @@ DELEGATE="$ROOT/scripts/agy-delegate.sh"
 MEASURE="$ROOT/scripts/measure-session.py"
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-# Isolate from the developer's ~/.claude/settings.json so load_plugin_options (#101)
-# never leaks host pluginConfigs into unit tests.
+# Isolate from the developer's ~/.claude/settings.json, ~/.gemini/antigravity-cli/*,
+# host MDM admin_settings.json, and auth env vars so host credentials/config never
+# leak into unit tests.
 export CLAUDE_CONFIG_DIR="$TMP/claude-config"
+export HOME="$TMP/home"
+mkdir -p "$HOME"
+export AGY_ADMIN_SETTINGS_PATH="$TMP/nonexistent-admin-settings.json"
+unset AGY_ADC_AUTH AGY_LLM_GATEWAY_URL AGY_GATEWAY_URL GEMINI_API_KEY \
+      AGY_BLOCK_CONSUMER_OAUTH AGY_ALLOW_CONSUMER_OAUTH AGY_CLI_FORCE_FILE_TOKEN_STORAGE
 # SKIP is separate from PASS on purpose: a check that could not run is not a check that
 # passed. The CHANGELOG-placement gate needs a PR base, so it is skipped on a local run
 # and on push, and counting it green there would hide the fact that nothing judged it.
@@ -282,6 +288,80 @@ case "${STUB_MODE:-text}" in
   json_quota) printf '{"conversation_id":"","status":"ERROR","response":"","error":"quota exceeded for this model","usage":{}}'; exit 1 ;;
   json_structured_only) printf '{"conversation_id":"c-schema","status":"SUCCESS","response":"","structured_output":{"summary":"ok","count":2},"usage":{"input_tokens":50,"output_tokens":12,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":62}}'; exit 0 ;;
   json_usage_big) printf '{"conversation_id":"c-u","status":"SUCCESS","response":"USAGE_OK\n","usage":{"input_tokens":100000,"output_tokens":20000,"thinking_tokens":5000,"cache_read_tokens":500000,"total_tokens":120000}}'; exit 0 ;;
+  # v0.31.2 (#123): CLI flag parse & option validation errors (must classify as exit 16 CLI_FLAG_ERROR,
+  # never exit 15 PERMISSION_DENIED or exit 12 TIMEOUT despite Usage of agy: mentioning both flags).
+  flag_undef_singular)
+    printf '%s\n' \
+      'flag provided but not defined: -bogus' \
+      'Usage of agy:' \
+      '  -dangerously-skip-permissions' \
+      '        Auto-approve all tool permissions' \
+      '  -print-timeout duration' \
+      '        Timeout for print mode (default 5m0s)' >&2
+    exit 2 ;;
+  flag_undef_plural)
+    printf '%s\n' \
+      'flags provided but not defined: -bogus-flag' \
+      'Usage of agy:' \
+      '  -dangerously-skip-permissions' \
+      '  -print-timeout duration' >&2
+    exit 2 ;;
+  flag_bad_duration)
+    printf '%s\n' \
+      'invalid value "900" for flag -print-timeout: time: missing unit in duration "900"' \
+      'Usage of agy:' \
+      '  -dangerously-skip-permissions' \
+      '  -print-timeout duration' >&2
+    exit 2 ;;
+  flag_bad_settings)
+    echo 'Error: --settings must be a JSON object, got array' >&2
+    exit 1 ;;
+  flag_bad_schema)
+    echo 'Error: invalid --json-schema: unexpected end of JSON input' >&2
+    exit 1 ;;
+  json_reply_mentions_flag_err)
+    printf '{"conversation_id":"c-fl","status":"SUCCESS","response":"JSONBODY: Go prints flag provided but not defined and Usage of agy: on rc 2\n","usage":{"input_tokens":8,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":12}}'
+    exit 0 ;;
+  softdeny_multi_15x)
+    echo 'no output produced — a tool required the "command", "write_file" permissions that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>), write_file(<target>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.' >&2
+    exit 0 ;;
+  softdeny_approval_15x)
+    echo 'no output produced — the "SendInput" tool(s) required approval that headless mode cannot prompt for, so it was auto-denied.' >&2
+    exit 0 ;;
+  json_denied_precedence)
+    echo 'no output produced — a tool required the "write_file" permission that headless mode cannot prompt for, so it was auto-denied. Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.' >&2
+    printf '{"conversation_id":"c-prec","status":"SUCCESS","response":"","usage":{"input_tokens":10,"output_tokens":2,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":12},"denied_actions":[{"action":"mcp_tool","display_name":"McpTool"}]}'
+    exit 0 ;;
+  # v0.32.0: runtime ToS 403, agy 1.5.17+ prepaid wallet exhaustion, agy 1.5.20 unknown -r fail-fast
+  tos_403)
+    echo 'error: HTTP 403 Forbidden: This service has been disabled in this account for violation of Terms of Service' >&2
+    printf '{"conversation_id":"c-tos","status":"ERROR","response":"","error":"This service has been disabled in this account for violation of Terms of Service","usage":{}}'
+    exit 3 ;;
+  tos_403_alt)
+    echo 'Error: 403 Terms of Service violation' >&2
+    exit 1 ;;
+  json_reply_mentions_tos)
+    printf '{"conversation_id":"c-tos-ok","status":"SUCCESS","response":"JSONBODY: Antigravity returns HTTP 403 for violation of Terms of Service on consumer logins\n","usage":{"input_tokens":10,"output_tokens":5,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":15}}'
+    exit 0 ;;
+  prepaid_balance_json)
+    printf '%s\n' \
+      "error: Your organization's prepaid balance is insufficient. Contact your administrator to add funds." \
+      'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Your organization'\''s prepaid balance is insufficient.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":false}' >&2
+    printf '{"conversation_id":"c-pp","status":"ERROR","response":"","error":"Your organization'\''s prepaid balance is insufficient. Contact your administrator to add funds.","usage":{}}'
+    exit 3 ;;
+  prepaid_balance_text)
+    echo "error: Your organization's prepaid balance is insufficient. Contact your administrator to add funds." >&2
+    exit 3 ;;
+  prepaid_custom_ui_msg)
+    printf '%s\n' \
+      'error: Billing account requires administrator action.' \
+      'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): PREPAID_BALANCE_EXHAUSTED","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":false}' >&2
+    printf '{"conversation_id":"c-pp2","status":"ERROR","response":"","error":"Billing account requires administrator action.","usage":{}}'
+    exit 3 ;;
+  conv_not_found_json)
+    echo 'error: conversation "missing-conv-id" not found' >&2
+    printf '{"conversation_id":"missing-conv-id","status":"ERROR","response":"","error":"conversation \\"missing-conv-id\\" not found","duration_seconds":0.0002,"num_turns":0,"usage":{},"finished_reason":"error"}'
+    exit 1 ;;
   *)       echo "STUB_OK" ;;
 esac
 STUB
@@ -373,17 +453,19 @@ check "agy timeout -> exit 12 + signal" 12 "$rc" "TIMEOUT" "$out"
 out=$(STUB_MODE=badmodel "$DELEGATE" "hi" 2>&1); rc=$?
 check "agy bad --model -> exit 14 + signal" 14 "$rc" "MODEL_UNAVAILABLE" "$out"
 
-# #104 + 0.31.0: unremapped --tier pro falls back from Gemini 4 Carbon (High) to
-# Gemini 4 Argon (High), then Gemini 3.1 Pro, then Gemini 3.1 Pro (High);
+# #104 + Neon default: unremapped --tier pro falls back from Gemini 4 Neon (High) to
+# Gemini 4 Carbon (High), Gemini 4 Argon (High), Gemini 3.1 Pro, then Gemini 3.1 Pro (High);
 # explicit tier_pro remap does NOT fall back.
 out=$(STUB_MODE=args STUB_REJECT_MODEL="$DEF_PRO" "$DELEGATE" --tier pro "hi" 2>&1); rc=$?
-check "pro tier falls back to Gemini 4 Argon (High) when Carbon is unavailable" 0 "$rc" "--model Gemini 4 Argon (High)" "$out"
-check "pro tier fallback emits stderr notice (#104)" 0 "$rc" "pro fell back to Gemini 4 Argon (High)" "$out"
-out_fb1=$(STUB_MODE=args STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Argon (High)" "$DELEGATE" --tier pro "hi" 2>&1); rc_fb1=$?
-check "pro tier falls back to Gemini 3.1 Pro when Carbon and Argon are unavailable (#104)" 0 "$rc_fb1" "--model Gemini 3.1 Pro" "$out_fb1"
-out_fb2=$(STUB_MODE=args STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Argon (High)|Gemini 3.1 Pro" "$DELEGATE" --tier pro "hi" 2>&1); rc_fb2=$?
-check "pro tier falls back to Gemini 3.1 Pro (High) when Carbon, Argon, and 3.1 Pro are unavailable (#104)" 0 "$rc_fb2" "--model Gemini 3.1 Pro (High)" "$out_fb2"
-err_fb=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_ok STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Argon (High)" "$DELEGATE" --tier pro "hi" 2>&1 >/dev/null); rc_fb=$?
+check "pro tier falls back to Gemini 4 Carbon (High) when Neon is unavailable" 0 "$rc" "--model Gemini 4 Carbon (High)" "$out"
+check "pro tier fallback emits stderr notice (#104)" 0 "$rc" "pro fell back to Gemini 4 Carbon (High)" "$out"
+out_fb_argon=$(STUB_MODE=args STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Carbon (High)" "$DELEGATE" --tier pro "hi" 2>&1); rc_fb_argon=$?
+check "pro tier falls back to Gemini 4 Argon (High) when Neon and Carbon are unavailable" 0 "$rc_fb_argon" "--model Gemini 4 Argon (High)" "$out_fb_argon"
+out_fb1=$(STUB_MODE=args STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Carbon (High)|Gemini 4 Argon (High)" "$DELEGATE" --tier pro "hi" 2>&1); rc_fb1=$?
+check "pro tier falls back to Gemini 3.1 Pro when Neon, Carbon, and Argon are unavailable (#104)" 0 "$rc_fb1" "--model Gemini 3.1 Pro" "$out_fb1"
+out_fb2=$(STUB_MODE=args STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Carbon (High)|Gemini 4 Argon (High)|Gemini 3.1 Pro" "$DELEGATE" --tier pro "hi" 2>&1); rc_fb2=$?
+check "pro tier falls back to Gemini 3.1 Pro (High) when Neon, Carbon, Argon, and 3.1 Pro are unavailable (#104)" 0 "$rc_fb2" "--model Gemini 3.1 Pro (High)" "$out_fb2"
+err_fb=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_ok STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Carbon (High)|Gemini 4 Argon (High)" "$DELEGATE" --tier pro "hi" 2>&1 >/dev/null); rc_fb=$?
 check "pro tier fallback records Gemini 3.1 Pro in AGY_USAGE (#104)" 0 "$rc_fb" '"model": "Gemini 3.1 Pro"' "$err_fb"
 out_remap_fb=$(STUB_MODE=args STUB_REJECT_MODEL="Custom Pro" CLAUDE_PLUGIN_OPTION_TIER_PRO="Custom Pro" "$DELEGATE" --tier pro "hi" 2>&1); rc_remap_fb=$?
 check "explicit tier_pro remap does not fall back to Gemini 3.1 Pro (#104)" 14 "$rc_remap_fb" "MODEL_UNAVAILABLE" "$out_remap_fb"
@@ -760,9 +842,9 @@ check "agy 1.1.25 soft deny (plain-text mode) -> exit 15" 15 "$sd25_rc" "PERMISS
 # same anchor words inside the model's text, with clean diagnostics, are a success.
 nc_out=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_reply_mentions_denial "$DELEGATE" "review it" 2>/dev/null); nc_rc=$?
 check "denial wording inside the reply alone never classifies (model text is not scanned)" 0 "$nc_rc" "JSONBODY" "$nc_out"
-# agy 1.1.27+: the envelope names the refused tool and the wrapper reads that first. The
-# soft route would still land this fixture on 15, so what separates the two paths is the
-# tool NAME in the signal — remove the denied_actions block and it disappears.
+# agy 1.1.27+: the envelope names the refused tool in `.denied_actions` and the wrapper reads
+# that first (falling back to diagnostic stderr/error extraction via extract_denied_actions()
+# only when `.denied_actions` is absent or empty; precedence is tested directly below).
 da_err=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_denied_actions_120 "$DELEGATE" "write a file" 2>&1 >/dev/null); da_rc=$?
 check "agy 1.2.0 denied_actions (write_file) -> exit 15" 15 "$da_rc" "PERMISSION_DENIED" "$da_err"
 check "agy 1.2.0 denied_actions names the tool in the signal" 15 "$da_rc" "denied: write_file" "$da_err"
@@ -2146,10 +2228,12 @@ if not m:
     print("flash tier default not found (model_for_tier pattern changed?)"); raise SystemExit
 default = m.group(1)
 # Derive the key from the default rather than enumerating versions. Support Gemini 4
-# element codenames (Hydrogen / Carbon / Argon) alongside numeric Flash versions.
+# element codenames (Hydrogen / Neon / Carbon / Argon) alongside numeric Flash versions.
 dl = default.lower()
 if "hydrogen" in dl:
     key = "gemini_hydrogen"
+elif "neon" in dl:
+    key = "gemini_neon"
 elif "carbon" in dl:
     key = "gemini_carbon"
 elif "argon" in dl:
@@ -2176,20 +2260,22 @@ if [ "$out" = "OK" ]; then
   echo "ok: prices.json gemini_flash matches the shipped flash tier"; PASS=$((PASS+1));
 else echo "FAIL: $out"; FAIL=$((FAIL+1)); fi
 
-# agy-cost-compare --tier pro uses gemini_carbon / gemini_argon (out 10.00) by default
-# and gemini_pro (out 12.00) when remapped or fallen back to 3.1 Pro.
-cc_argon=$(STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
-check "agy-cost-compare --tier pro uses gemini_carbon (out 10.00) by default" 0 "$?" "10.00" "$cc_argon"
-cc_argon_fb=$(STUB_MODE=text STUB_REJECT_MODEL="$DEF_PRO" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
-check "agy-cost-compare --tier pro uses gemini_argon (out 10.00) after fallback from Carbon to Argon" 0 "$?" "10.00" "$cc_argon_fb"
+# agy-cost-compare --tier pro uses gemini_neon (out 15.00) by default,
+# gemini_carbon / gemini_argon (out 10.00) on fallback, and gemini_pro (out 12.00) on 3.1 Pro.
+cc_neon=$(STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
+check "agy-cost-compare --tier pro uses gemini_neon (out 15.00) by default" 0 "$?" "15.00" "$cc_neon"
+cc_neon_alias=$(STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier neon "hi" 2>/dev/null)
+check "agy-cost-compare --tier neon uses gemini_neon (out 15.00)" 0 "$?" "15.00" "$cc_neon_alias"
+cc_carbon_fb=$(AGY_PRICING_DATE=2026-11-24 STUB_MODE=text STUB_REJECT_MODEL="$DEF_PRO" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
+check "agy-cost-compare --tier pro uses gemini_carbon intro (out 10.00) on 2026-11-24 after fallback from Neon to Carbon" 0 "$?" "10.00" "$cc_carbon_fb"
 cc_pro31=$(STUB_MODE=text CLAUDE_PLUGIN_OPTION_TIER_PRO="Gemini 3.1 Pro" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
 check "agy-cost-compare --tier pro uses gemini_pro (out 12.00) when remapped to 3.1 Pro" 0 "$?" "12.00" "$cc_pro31"
 cc_pro31_pc=$(STUB_MODE=text CLAUDE_CONFIG_DIR="$PCDIR" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
 check "agy-cost-compare --tier pro reads tier_pro from settings.json pluginConfigs (#101)" 0 "$?" "12.00" "$cc_pro31_pc"
-cc_pro31_fb=$(STUB_MODE=text STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Argon (High)" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
+cc_pro31_fb=$(STUB_MODE=text STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Carbon (High)|Gemini 4 Argon (High)" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
 check "agy-cost-compare --tier pro uses gemini_pro (out 12.00) after runtime fallback to 3.1 Pro (#104)" 0 "$?" "12.00" "$cc_pro31_fb"
-cc_fl38_fb=$(STUB_MODE=text STUB_REJECT_MODEL="$DEF_FLASH" "$ROOT/scripts/agy-cost-compare.sh" --tier flash "hi" 2>/dev/null)
-check "agy-cost-compare --tier flash switches from Hydrogen (out 7.50) to 3.8 Flash (out 3.75) after fallback" 0 "$?" "3.75" "$cc_fl38_fb"
+cc_fl38_fb=$(AGY_PRICING_DATE=2026-11-24 STUB_MODE=text STUB_REJECT_MODEL="$DEF_FLASH" "$ROOT/scripts/agy-cost-compare.sh" --tier flash "hi" 2>/dev/null)
+check "agy-cost-compare --tier flash switches from Hydrogen (out 7.50) to 3.8 Flash promo (out 3.75) on 2026-11-24 after fallback" 0 "$?" "3.75" "$cc_fl38_fb"
 cc_u_exact=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_usage_big "$ROOT/scripts/agy-cost-compare.sh" --tier flash "hi" 2>/dev/null)
 check "agy-cost-compare prices exact AGY_USAGE tokens + additive cache_read ($0.3375)" 0 "$?" '$0.3375' "$cc_u_exact"
 check "agy-cost-compare marks AGY_USAGE run as measured rather than chars/4" 0 0 "measured from AGY_USAGE" "$cc_u_exact"
@@ -2203,7 +2289,7 @@ echo "STUB_OK"
 STUB
 chmod +x "$BADU_BIN/agy"
 cc_badu=$(PATH="$BADU_BIN:$PATH" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
-check "agy-cost-compare --tier pro survives malformed AGY_USAGE without reverting to flash rates" 0 "$?" "10.00" "$cc_badu"
+check "agy-cost-compare --tier pro survives malformed AGY_USAGE without reverting to flash rates" 0 "$?" "15.00" "$cc_badu"
 
 echo "== measure-session.py =="
 SESS="$TMP/sess.jsonl"
@@ -2917,6 +3003,12 @@ echo "== v0.31.0 Gemini 4 tiers, 2-layer fallback cache, effort, scoped settings
 # 1. Tier aliases + --effort suffix rewriting / raw flag forwarding
 out=$(STUB_MODE=args "$DELEGATE" --tier lite "hi" 2>/dev/null); rc=$?
 check "lite tier alias -> Gemini 4 Hydrogen (Low)" 0 "$rc" "--model Gemini 4 Hydrogen (Low)" "$out"
+out=$(STUB_MODE=args "$DELEGATE" --tier neon "hi" 2>/dev/null); rc=$?
+check "neon tier alias -> Gemini 4 Neon (High)" 0 "$rc" "--model Gemini 4 Neon (High)" "$out"
+out=$(STUB_MODE=args "$DELEGATE" --tier neon --effort xhigh "hi" 2>/dev/null); rc=$?
+check "--tier neon --effort xhigh rewrites display suffix to (XHigh)" 0 "$rc" "--model Gemini 4 Neon (XHigh)" "$out"
+out=$(STUB_MODE=args "$DELEGATE" --tier carbon "hi" 2>/dev/null); rc=$?
+check "carbon tier alias -> Gemini 4 Carbon (High)" 0 "$rc" "--model Gemini 4 Carbon (High)" "$out"
 out=$(STUB_MODE=args "$DELEGATE" --tier argon "hi" 2>/dev/null); rc=$?
 check "argon tier alias -> Gemini 4 Argon (High)" 0 "$rc" "--model Gemini 4 Argon (High)" "$out"
 out=$(STUB_MODE=args "$DELEGATE" --tier flash-38 "hi" 2>/dev/null); rc=$?
@@ -2941,11 +3033,11 @@ check "--tier flash --effort xhigh adapts fallback to Gemini 3.8 Flash (High)" 0
 # 2. Layer 1: `Available models:` 1-hop Cold-Miss Jump (skips intermediate unavailable fallbacks)
 L1_CNT="$TMP/l1-count"; rm -f "$L1_CNT"
 out=$(STUB_MODE=args STUB_CALL_COUNT_FILE="$L1_CNT" \
-      STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Argon (High)|Gemini 3.1 Pro|Gemini 3.1 Pro (High)|Gemini 3.1 Pro (Low)|Gemini 4 Hydrogen (High)" \
+      STUB_REJECT_MODEL="$DEF_PRO|Gemini 4 Carbon (High)|Gemini 4 Argon (High)|Gemini 3.1 Pro|Gemini 3.1 Pro (High)|Gemini 3.1 Pro (Low)|Gemini 4 Hydrogen (High)" \
       STUB_AVAIL_MODELS="  gemini-3.8-flash-high           Gemini 3.8 Flash (High)\n  gemini-3.5-flash-lite           Gemini 3.5 Flash Lite" \
       "$DELEGATE" --tier pro "hi" 2>&1); rc=$?
-check "Layer 1: Available models jumps straight from Carbon to Gemini 3.8 Flash (High)" 0 "$rc" "--model Gemini 3.8 Flash (High)" "$out"
-check "Layer 1: 1-hop jump makes exactly 2 agy calls (skips 5 intermediate fallbacks)" 0 0 "2" "$(cat "$L1_CNT" 2>/dev/null)"
+check "Layer 1: Available models jumps straight from Neon to Gemini 3.8 Flash (High)" 0 "$rc" "--model Gemini 3.8 Flash (High)" "$out"
+check "Layer 1: 1-hop jump makes exactly 2 agy calls (skips 6 intermediate fallbacks)" 0 0 "2" "$(cat "$L1_CNT" 2>/dev/null)"
 
 L1_NOMATCH="$TMP/l1-nomatch"; rm -f "$L1_NOMATCH"
 out=$(STUB_MODE=args STUB_CALL_COUNT_FILE="$L1_NOMATCH" \
@@ -2999,7 +3091,7 @@ echo '{"tier":"g1-ultra"}' > "$THOME/.gemini/antigravity-cli/cache/onboarding.js
 rm -f "$L2_CNT"
 out=$(HOME="$THOME" AGY_TIER_CACHE=on AGY_TIER_CACHE_DIR="$TCACHE" STUB_MODE=args STUB_CALL_COUNT_FILE="$L2_CNT" \
       "$DELEGATE" --tier pro "hi" 2>/dev/null); rc=$?
-check "Layer 2: onboarding.json content change invalidates fingerprint -> tries primary Carbon High" 0 "$rc" "--model $DEF_PRO" "$out"
+check "Layer 2: onboarding.json content change invalidates fingerprint -> tries primary Neon High" 0 "$rc" "--model $DEF_PRO" "$out"
 check "Layer 2: plan switch ran primary directly (1 agy call)" 0 0 "1" "$(cat "$L2_CNT" 2>/dev/null)"
 
 # Pin exact tier_cache_key() parity between agy-delegate.sh and doctor.sh
@@ -3020,6 +3112,7 @@ else echo "ok: auto tier cache skips <64KB stub agy binaries (Guardrail 4)"; PAS
 out=$(STUB_SETTINGS_CAPABLE=1 STUB_MODE=args "$DELEGATE" --read-only --allow-url "research x" 2>/dev/null); rc=$?
 check "--read-only --allow-url synthesizes --settings on agy >= 1.4.10" 0 "$rc" "--settings" "$out"
 check "--read-only --allow-url includes read_url(*) in permissions.allow" 0 "$rc" "read_url(*)" "$out"
+check "--read-only --allow-url sets allowNonWorkspaceAccess:false" 0 "$rc" '"allowNonWorkspaceAccess":false' "$out"
 check "--read-only --allow-url includes ask write_file(*) + command(*) for Enterprise V1" 0 "$rc" '"ask":["write_file(*)","command(*)"]' "$out"
 if has '--dangerously-skip-permissions' "$out" || has '--mode plan' "$out"; then
   echo "FAIL: --read-only injected --yolo or --mode plan"; FAIL=$((FAIL+1));
@@ -3029,6 +3122,7 @@ if has 'read_file(*)' "$out" || has 'list_dir' "$out" || has 'search_web' "$out"
 else echo "ok: --read-only never emits host-wide read_file(*) or invalid grant actions"; PASS=$((PASS+1)); fi
 out_ro_nourl=$(STUB_SETTINGS_CAPABLE=1 STUB_MODE=args "$DELEGATE" --read-only "review x" 2>/dev/null); rc_ro_nourl=$?
 check "--read-only without --allow-url sets empty permissions.allow []" 0 "$rc_ro_nourl" '"allow":[]' "$out_ro_nourl"
+check "--read-only without --allow-url sets allowNonWorkspaceAccess:false" 0 "$rc_ro_nourl" '"allowNonWorkspaceAccess":false' "$out_ro_nourl"
 check "--read-only without --allow-url sets ask write_file(*) + command(*)" 0 "$rc_ro_nourl" '"ask":["write_file(*)","command(*)"]' "$out_ro_nourl"
 
 # Guardrail 1: on agy < 1.4.10 (no --settings in --help), --read-only omits --settings AND never injects --mode plan
@@ -3212,6 +3306,1398 @@ if has 'does NOT take effect' "$probe_single_bad"; then
   echo "ok: single-column /model mismatch still warns (cut -s -f2 guard)"; PASS=$((PASS+1));
 else echo "FAIL: single-column /model mismatch was accepted: $probe_single_bad"; FAIL=$((FAIL+1)); fi
 
+echo "== v0.31.2 Gemini 4 Neon (#122) & Issue #123 (CLI_FLAG_ERROR, timeout, write default, denied_actions) =="
+
+# 1. PR #122 polish: Neon --effort max -> (XHigh), pro --effort xhigh -> Carbon (High) fallback cap,
+#    --tier carbon -> Neon fallback, and userConfig schema checks (tier_neon, tier_carbon, timeout="")
+out_nmax=$(STUB_MODE=args "$DELEGATE" --tier pro --effort max "hi" 2>/dev/null); rc_nmax=$?
+check "pro --effort max caps display suffix to Gemini 4 Neon (XHigh)" 0 "$rc_nmax" "--model Gemini 4 Neon (XHigh)" "$out_nmax"
+out_nx_fb=$(STUB_MODE=args STUB_REJECT_MODEL="Gemini 4 Neon (XHigh)" "$DELEGATE" --tier pro --effort xhigh "hi" 2>/dev/null); rc_nx_fb=$?
+check "pro --effort xhigh adapts Neon->Carbon fallback from (XHigh) to Gemini 4 Carbon (High)" 0 "$rc_nx_fb" "--model Gemini 4 Carbon (High)" "$out_nx_fb"
+out_cb_fb=$(STUB_MODE=args STUB_REJECT_MODEL="Gemini 4 Carbon (High)" "$DELEGATE" --tier carbon "hi" 2>&1); rc_cb_fb=$?
+check "--tier carbon falls back to Gemini 4 Neon (High) when Carbon is unavailable" 0 "$rc_cb_fb" "--model Gemini 4 Neon (High)" "$out_cb_fb"
+out_cb_remap=$(STUB_MODE=args CLAUDE_PLUGIN_OPTION_TIER_CARBON="Gemini 3.1 Pro" "$DELEGATE" --tier carbon "hi" 2>/dev/null); rc_cb_remap=$?
+check "CLAUDE_PLUGIN_OPTION_TIER_CARBON remaps --tier carbon" 0 "$rc_cb_remap" "--model Gemini 3.1 Pro" "$out_cb_remap"
+pjson_chk=$(ROOT="$ROOT" python3 - <<'PY'
+import json, os
+pj = json.load(open(os.path.join(os.environ["ROOT"], ".claude-plugin", "plugin.json")))
+uc = pj["userConfig"]
+assert pj["version"] == "0.32.3", pj["version"]
+assert uc["timeout"]["default"] == "", uc["timeout"]["default"]
+assert uc["tier_neon"]["default"] == "", uc["tier_neon"]["default"]
+assert uc["tier_carbon"]["default"] == "", uc["tier_carbon"]["default"]
+print("OK")
+PY
+)
+check "plugin.json 0.32.3 has empty default for timeout, tier_neon, and tier_carbon" 0 "$?" "OK" "$pjson_chk"
+
+# 2. Issue #123 Item 1: CLI flag / option errors -> exit 16 CLI_FLAG_ERROR (never exit 15 or 12)
+fl1_out=$(STUB_MODE=flag_undef_singular "$DELEGATE" "hi" 2>&1); fl1_rc=$?
+check "singular 'flag provided but not defined' + Usage -> exit 16 CLI_FLAG_ERROR" 16 "$fl1_rc" '"status":"CLI_FLAG_ERROR"' "$fl1_out"
+if has 'PERMISSION_DENIED' "$fl1_out" || has '"status":"TIMEOUT"' "$fl1_out"; then
+  echo "FAIL: singular flag error misclassified as PERMISSION_DENIED or TIMEOUT: $fl1_out"; FAIL=$((FAIL+1))
+else echo "ok: singular flag error with Usage of agy: does not trigger PERMISSION_DENIED or TIMEOUT"; PASS=$((PASS+1)); fi
+
+fl2_out=$(STUB_MODE=flag_undef_plural "$DELEGATE" "hi" 2>&1); fl2_rc=$?
+check "plural 'flags provided but not defined' (agy 1.5.x) -> exit 16 CLI_FLAG_ERROR" 16 "$fl2_rc" '"status":"CLI_FLAG_ERROR"' "$fl2_out"
+
+fl3_out=$(STUB_MODE=flag_bad_duration "$DELEGATE" "hi" 2>&1); fl3_rc=$?
+check "missing unit in duration + -print-timeout Usage -> exit 16 (not TIMEOUT 12 or PERMISSION 15)" 16 "$fl3_rc" '"status":"CLI_FLAG_ERROR"' "$fl3_out"
+
+fl4_out=$(STUB_SETTINGS_CAPABLE=1 STUB_MODE=flag_bad_settings "$DELEGATE" --settings '[]' "hi" 2>&1); fl4_rc=$?
+check "--settings non-object error -> exit 16 CLI_FLAG_ERROR" 16 "$fl4_rc" '"status":"CLI_FLAG_ERROR"' "$fl4_out"
+
+fl5_out=$(STUB_MODE=flag_bad_schema "$DELEGATE" --json-schema '{bad' "hi" 2>&1); fl5_rc=$?
+check "invalid --json-schema error -> exit 16 CLI_FLAG_ERROR" 16 "$fl5_rc" '"status":"CLI_FLAG_ERROR"' "$fl5_out"
+
+fl_nc=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_reply_mentions_flag_err "$DELEGATE" "explain flags" 2>/dev/null); fl_nc_rc=$?
+check "model reply mentioning 'flag provided but not defined' + 'Usage of agy:' stays exit 0" 0 "$fl_nc_rc" "JSONBODY" "$fl_nc"
+
+# Synced callers for exit 16 (agy-job rc_label + agy-handoff fast abort without verify)
+JREG16="$TMP/jobs16"; mkdir -p "$JREG16/j16" "$JREG16/j1"
+printf 'id=j16\ncwd=%s\nstarted=now\ntask=t\n' "$TMP" > "$JREG16/j16/meta"
+echo "16" > "$JREG16/j16/rc"; echo "rc:16" > "$JREG16/j16/final"
+j16_st=$(ANTIGRAVITY_JOBS="$JREG16" "$ROOT/scripts/agy-job.sh" status j16 2>&1)
+check "agy-job status labels rc=16 as CLI_FLAG_ERROR" 0 "$?" "CLI_FLAG_ERROR" "$j16_st"
+printf 'id=j1\ncwd=%s\nstarted=now\ntask=t\n' "$TMP" > "$JREG16/j1/meta"
+echo "1" > "$JREG16/j1/rc"; echo "rc:1" > "$JREG16/j1/final"
+j1_st=$(ANTIGRAVITY_JOBS="$JREG16" "$ROOT/scripts/agy-job.sh" status j1 2>&1)
+check "agy-job status labels rc=1 as USAGE error" 0 "$?" "USAGE error" "$j1_st"
+
+HREPO16="$TMP/hrepo16"; mkdir -p "$HREPO16"
+( cd "$HREPO16" && git init -q && git config user.email t@e && git config user.name t && echo ok > a.txt && git add a.txt && git commit -qm init )
+rm -f "$TMP/vcount16"
+cat > "$TMP/vfy16.sh" <<V16
+#!/usr/bin/env bash
+echo ran > "$TMP/vcount16"; exit 0
+V16
+chmod +x "$TMP/vfy16.sh"
+ho16_out=$(STUB_MODE=flag_undef_plural "$HANDOFF" --dir "$HREPO16" --new-project off --verify "$TMP/vfy16.sh" "do x" 2>&1); ho16_rc=$?
+check "agy-handoff fast-aborts with exit 16 on CLI_FLAG_ERROR" 16 "$ho16_rc" "executor unavailable (agy-delegate exit 16)" "$ho16_out"
+[ ! -e "$TMP/vcount16" ] && { echo "ok: agy-handoff did not run verify on exit 16"; PASS=$((PASS+1)); } || { echo "FAIL: agy-handoff ran verify after exit 16"; FAIL=$((FAIL+1)); }
+ho1_out=$("$HANDOFF" --dir "$HREPO16" --new-project off --timeout bogus --verify "$TMP/vfy16.sh" "do x" 2>&1); ho1_rc=$?
+check "agy-handoff fast-aborts with exit 1 on delegate usage error (--timeout bogus)" 1 "$ho1_rc" "executor unavailable (agy-delegate exit 1)" "$ho1_out"
+[ ! -e "$TMP/vcount16" ] && { echo "ok: agy-handoff did not run verify on delegate exit 1"; PASS=$((PASS+1)); } || { echo "FAIL: agy-handoff ran verify after delegate exit 1"; FAIL=$((FAIL+1)); }
+
+# 3. Issue #123 Item 2: unit-less --timeout normalization, upfront Go duration validation, and standalone outer_timeout_secs
+out=$("$DELEGATE" --timeout 900 --print-command "hi" 2>/dev/null); rc=$?
+check "--timeout 900 normalizes to --print-timeout 900s" 0 "$rc" "--print-timeout 900s" "$out"
+out=$("$DELEGATE" --timeout 0 --print-command "hi" 2>/dev/null); rc=$?
+check "--timeout 0 normalizes to --print-timeout 0s" 0 "$rc" "--print-timeout 0s" "$out"
+out=$("$DELEGATE" --timeout 1h30m --print-command "hi" 2>/dev/null); rc=$?
+check "--timeout 1h30m preserved" 0 "$rc" "--print-timeout 1h30m" "$out"
+out=$("$DELEGATE" --timeout 500ms --print-command "hi" 2>/dev/null); rc=$?
+check "--timeout 500ms preserved" 0 "$rc" "--print-timeout 500ms" "$out"
+out=$("$DELEGATE" --timeout 1.5m --print-command "hi" 2>/dev/null); rc=$?
+check "--timeout 1.5m preserved" 0 "$rc" "--print-timeout 1.5m" "$out"
+out=$("$DELEGATE" --timeout $'100\xc2\xb5s' --print-command "hi" 2>/dev/null); rc=$?
+check "--timeout 100µs normalizes to ASCII --print-timeout 100us" 0 "$rc" "--print-timeout 100us" "$out"
+
+for bad_to in bogus "" "-5s" "-10" "10d" "5min" ".s"; do
+  b_out=$("$DELEGATE" --timeout "$bad_to" --print-command "hi" 2>&1); b_rc=$?
+  if [ "$b_rc" -ne 1 ] || ! has 'invalid --timeout' "$b_out"; then
+    echo "FAIL: --timeout '$bad_to' expected exit 1 + invalid --timeout, got rc=$b_rc ($b_out)"; FAIL=$((FAIL+1))
+  else
+    PASS=$((PASS+1))
+  fi
+done
+echo "ok: upfront --timeout validation rejects empty, negative, and non-Go-duration values with exit 1"
+
+out=$(AGY_TIMEOUT=900 CLAUDE_PLUGIN_OPTION_TIMEOUT=7m "$DELEGATE" --print-command "hi" 2>/dev/null); rc=$?
+check "AGY_TIMEOUT=900 overrides CLAUDE_PLUGIN_OPTION_TIMEOUT and normalizes to 900s" 0 "$rc" "--print-timeout 900s" "$out"
+out=$(AGY_TIMEOUT=900 "$DELEGATE" --timeout 4m --print-command "hi" 2>/dev/null); rc=$?
+check "explicit --timeout overrides AGY_TIMEOUT" 0 "$rc" "--print-timeout 4m" "$out"
+out=$(AGY_TIMEOUT=bogus "$DELEGATE" --print-command "hi" 2>&1); rc=$?
+check "invalid AGY_TIMEOUT warns and falls back to 5m default" 0 "$rc" "--print-timeout 5m" "$out"
+check "invalid AGY_TIMEOUT emits stderr warning" 0 "$rc" "invalid AGY_TIMEOUT" "$out"
+out=$(CLAUDE_PLUGIN_OPTION_TIMEOUT=bogus "$DELEGATE" --yolo --print-command "hi" 2>&1); rc=$?
+check "invalid CLAUDE_PLUGIN_OPTION_TIMEOUT warns and falls back to 25m write default" 0 "$rc" "--print-timeout 25m" "$out"
+
+ots_1h30m="$(bash -c 'eval "$(sed -n "/^outer_timeout_secs()/,/^}/p" "'"$DELEGATE"'")"; outer_timeout_secs 1h30m')"
+ots_2m30s="$(bash -c 'eval "$(sed -n "/^outer_timeout_secs()/,/^}/p" "'"$DELEGATE"'")"; outer_timeout_secs 2m30s')"
+ots_1p5m="$(bash -c 'eval "$(sed -n "/^outer_timeout_secs()/,/^}/p" "'"$DELEGATE"'")"; outer_timeout_secs 1.5m')"
+ots_500ms="$(bash -c 'eval "$(sed -n "/^outer_timeout_secs()/,/^}/p" "'"$DELEGATE"'")"; outer_timeout_secs 500ms')"
+ots_900="$(bash -c 'eval "$(sed -n "/^outer_timeout_secs()/,/^}/p" "'"$DELEGATE"'")"; outer_timeout_secs 900')"
+ots_0m0s="$(bash -c 'eval "$(sed -n "/^outer_timeout_secs()/,/^}/p" "'"$DELEGATE"'")"; outer_timeout_secs 0m0s')"
+check "standalone outer_timeout_secs 1h30m -> 5520 (not 375)" 0 0 "5520" "$ots_1h30m"
+check "standalone outer_timeout_secs 2m30s -> 187" 0 0 "187" "$ots_2m30s"
+check "standalone outer_timeout_secs 1.5m -> 125" 0 0 "125" "$ots_1p5m"
+check "standalone outer_timeout_secs 500ms -> 36 (rounds up to 1s + 35s pad, never 0)" 0 0 "36" "$ots_500ms"
+check "standalone outer_timeout_secs 900 -> 1020" 0 0 "1020" "$ots_900"
+check "standalone outer_timeout_secs 0m0s -> 0" 0 0 "0" "$ots_0m0s"
+
+# 4. Issue #123 Item 3: mode-scaled 25m write-run default vs 5m read/plan default
+out=$("$DELEGATE" --mode accept-edits --print-command "hi" 2>/dev/null); rc=$?
+check "--mode accept-edits defaults unset timeout to 25m" 0 "$rc" "--print-timeout 25m" "$out"
+out=$("$DELEGATE" --mode auto --print-command "hi" 2>/dev/null); rc=$?
+check "--mode auto defaults unset timeout to 25m" 0 "$rc" "--print-timeout 25m" "$out"
+out=$("$DELEGATE" --yolo --print-command "hi" 2>/dev/null); rc=$?
+check "--yolo defaults unset timeout to 25m" 0 "$rc" "--print-timeout 25m" "$out"
+out=$("$DELEGATE" --yolo --read-only --print-command "hi" 2>&1); rc=$?
+check "--yolo --read-only rejected as conflicting flags (exit 1)" 1 "$rc" "cannot combine --read-only with --yolo" "$out"
+out=$("$DELEGATE" --read-only --mode plan --print-command "hi" 2>/dev/null); rc=$?
+check "--read-only --mode plan stays valid and keeps 5m read/plan default" 0 "$rc" "--print-timeout 5m" "$out"
+out=$("$DELEGATE" --yolo --mode plan --print-command "hi" 2>/dev/null); rc=$?
+check "--yolo --mode plan keeps 5m plan default" 0 "$rc" "--print-timeout 5m" "$out"
+out=$("$DELEGATE" --mode plan --print-command "hi" 2>/dev/null); rc=$?
+check "--mode plan keeps 5m plan default" 0 "$rc" "--print-timeout 5m" "$out"
+
+# 5. Issue #123 Item 4: diagnostic-only extract_denied_actions() + .denied_actions precedence
+sd_cmd_err=$(STUB_MODE=softdeny_1125 "$DELEGATE" "run ls" 2>&1 >/dev/null); sd_cmd_rc=$?
+check "softdeny_1125 (no JSON) extracts denied: command from stderr" 15 "$sd_cmd_rc" "denied: command)" "$sd_cmd_err"
+sd_wf_err=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_softdeny_1125 "$DELEGATE" "write f" 2>&1 >/dev/null); sd_wf_rc=$?
+check "json_softdeny_1125 (no denied_actions field) extracts denied: write_file from stderr" 15 "$sd_wf_rc" "denied: write_file)" "$sd_wf_err"
+hd_wf_err=$(STUB_MODE=harddeny "$DELEGATE" "write f" 2>&1 >/dev/null); hd_wf_rc=$?
+check "harddeny extracts denied: write_file from stderr" 15 "$hd_wf_rc" "denied: write_file)" "$hd_wf_err"
+hd_sig_line="$(printf '%s\n' "$hd_wf_err" | grep '^AGY_SIGNAL ')"
+if has '/tmp/x/probe.txt' "$hd_sig_line"; then
+  echo "FAIL: AGY_SIGNAL leaked file path from stderr: $hd_sig_line"; FAIL=$((FAIL+1))
+else echo "ok: extract_denied_actions never leaks target paths into AGY_SIGNAL"; PASS=$((PASS+1)); fi
+
+sd_multi_err=$(STUB_MODE=softdeny_multi_15x "$DELEGATE" "build" 2>&1 >/dev/null); sd_multi_rc=$?
+check "multi-tool stderr extracts denied: command write_file" 15 "$sd_multi_rc" "denied: command write_file)" "$sd_multi_err"
+sd_app_err=$(STUB_MODE=softdeny_approval_15x "$DELEGATE" "send" 2>&1 >/dev/null); sd_app_rc=$?
+check "approval-only tool stderr extracts denied: SendInput (ignoring tool(s))" 15 "$sd_app_rc" "denied: SendInput)" "$sd_app_err"
+
+prec_err=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_denied_precedence "$DELEGATE" "call mcp" 2>&1 >/dev/null); prec_rc=$?
+check ".denied_actions (mcp_tool) takes precedence over stderr (write_file)" 15 "$prec_rc" "denied: mcp_tool)" "$prec_err"
+if has 'denied: write_file' "$prec_err"; then
+  echo "FAIL: stderr overwrote .denied_actions precedence: $prec_err"; FAIL=$((FAIL+1))
+else echo "ok: .denied_actions precedence preserved when non-empty"; PASS=$((PASS+1)); fi
+
+echo "== v0.31.3 agy 1.5.10–1.5.16 Catch-Up (-r/--resume, Auto/--read-only hardening, UNC pre-stat, effective_from pricing, doctor & trace) =="
+
+# 1. agy 1.5.16 -r / --resume <id> + --conversation=<id> normalization & validation
+out=$("$DELEGATE" -r conv-123 --print-command "hi" 2>/dev/null); rc=$?
+check "-r conv-123 normalizes to --conversation conv-123" 0 "$rc" "--conversation conv-123" "$out"
+out=$("$DELEGATE" --resume conv-456 --print-command "hi" 2>/dev/null); rc=$?
+check "--resume conv-456 normalizes to --conversation conv-456" 0 "$rc" "--conversation conv-456" "$out"
+out=$("$DELEGATE" --resume=conv-789 --print-command "hi" 2>/dev/null); rc=$?
+check "--resume=conv-789 normalizes to --conversation conv-789" 0 "$rc" "--conversation conv-789" "$out"
+out=$("$DELEGATE" --conversation=conv-abc --print-command "hi" 2>/dev/null); rc=$?
+check "--conversation=conv-abc normalizes to --conversation conv-abc" 0 "$rc" "--conversation conv-abc" "$out"
+out=$("$DELEGATE" --conversation conv-same -r conv-same --print-command "hi" 2>/dev/null); rc=$?
+check "duplicate identical --conversation + -r succeeds" 0 "$rc" "--conversation conv-same" "$out"
+
+for bad_cid in "" "   " "id with space" "-p" "--yolo"; do
+  case "$bad_cid" in
+    -*) exp_msg="requires a conversation ID, got option" ;;
+    *)  exp_msg="requires a non-empty conversation ID without whitespace" ;;
+  esac
+  b_out=$("$DELEGATE" -r "$bad_cid" --print-command "hi" 2>&1); b_rc=$?
+  if [ "$b_rc" -ne 1 ] || ! has "$exp_msg" "$b_out"; then
+    echo "FAIL: -r '$bad_cid' expected exit 1 + '$exp_msg', got rc=$b_rc ($b_out)"; FAIL=$((FAIL+1))
+  else
+    PASS=$((PASS+1))
+  fi
+  b_out2=$("$DELEGATE" "--resume=$bad_cid" --print-command "hi" 2>&1); b_rc2=$?
+  if [ "$b_rc2" -ne 1 ] || ! has "$exp_msg" "$b_out2"; then
+    echo "FAIL: --resume='$bad_cid' expected exit 1 + '$exp_msg', got rc=$b_rc2 ($b_out2)"; FAIL=$((FAIL+1))
+  else
+    PASS=$((PASS+1))
+  fi
+done
+echo "ok: -r and --resume= reject empty, whitespace, and flag-shaped conversation IDs via set_conv_id"
+
+out=$("$DELEGATE" --conversation conv-1 -r conv-2 --print-command "hi" 2>&1); rc=$?
+check "conflicting --conversation vs -r rejected (exit 1)" 1 "$rc" "conflicting conversation IDs" "$out"
+out=$("$DELEGATE" -c -r conv-1 --print-command "hi" 2>&1); rc=$?
+check "-c combined with -r rejected (exit 1)" 1 "$rc" "cannot combine --continue" "$out"
+out=$("$DELEGATE" --continue --conversation conv-1 --print-command "hi" 2>&1); rc=$?
+check "--continue combined with --conversation rejected (exit 1)" 1 "$rc" "cannot combine --continue" "$out"
+
+# PreToolUse gate parity for -r / --resume / --resume= / --conversation=
+( cd "$GATE_WS" && gate_cmd_err 'agy-delegate -r conv-123 "hi"' >/dev/null ); rc=$?
+check "gate: allows agy-delegate -r conv-123" 0 "$rc"
+( cd "$GATE_WS" && gate_cmd_err 'agy-delegate --resume conv-123 "hi"' >/dev/null ); rc=$?
+check "gate: allows agy-delegate --resume conv-123" 0 "$rc"
+( cd "$GATE_WS" && gate_cmd_err 'agy-delegate --resume=conv-123 "hi"' >/dev/null ); rc=$?
+check "gate: allows agy-delegate --resume=conv-123" 0 "$rc"
+( cd "$GATE_WS" && gate_cmd_err 'agy-delegate --conversation=conv-123 "hi"' >/dev/null ); rc=$?
+check "gate: allows agy-delegate --conversation=conv-123" 0 "$rc"
+( cd "$GATE_WS" && gate_cmd_err 'agy-job start -r conv-123 --dir sub "hi"' >/dev/null ); rc=$?
+check "gate: allows agy-job start -r conv-123 --dir sub" 0 "$rc"
+out=$(gate_cmd_err 'agy-handoff -r conv-123 "do x"'); rc=$?
+check "gate: blocks -r on agy-handoff (HANDOFF_VAL_OPTS unchanged)" 2 "$rc" "unknown or disallowed option for agy-handoff" "$out"
+out=$(gate_cmd_err 'agy-delegate -r -p "hi"'); rc=$?
+check "gate: blocks flag-shaped -r -p value" 2 "$rc" "requires a valid conversation ID" "$out"
+out=$(gate_cmd_err 'agy-delegate --resume= "hi"'); rc=$?
+check "gate: blocks empty --resume= value" 2 "$rc" "requires a valid conversation ID" "$out"
+out=$(gate_cmd_err 'agy-delegate -r conv-123 --dir /etc "hi"'); rc=$?
+check "gate: still blocks out-of-cwd --dir /etc after -r conv-123" 2 "$rc" "outside the current working directory" "$out"
+
+# 2. Auto mode vs --read-only / --allow-url mutual exclusion + write-note accuracy
+out=$("$DELEGATE" --allow-url --yolo --print-command "hi" 2>&1); rc=$?
+check "--allow-url --yolo rejected (exit 1)" 1 "$rc" "cannot combine --read-only/--allow-url with --yolo" "$out"
+out=$("$DELEGATE" --read-only --settings '{}' --print-command "hi" 2>&1); rc=$?
+check "--read-only --settings rejected (exit 1)" 1 "$rc" "cannot combine --read-only with --settings" "$out"
+out=$("$DELEGATE" --read-only --settings='{}' --print-command "hi" 2>&1); rc=$?
+check "--read-only --settings= rejected (exit 1)" 1 "$rc" "cannot combine --read-only with --settings" "$out"
+out=$("$DELEGATE" --allow-url --settings '{}' --print-command "hi" 2>&1); rc=$?
+check "--allow-url --settings rejected (exit 1)" 1 "$rc" "cannot combine --read-only/--allow-url with --settings" "$out"
+out=$("$DELEGATE" --allow-url --settings='{}' --print-command "hi" 2>&1); rc=$?
+check "--allow-url --settings= rejected (exit 1)" 1 "$rc" "cannot combine --read-only/--allow-url with --settings" "$out"
+out=$("$DELEGATE" --read-only --mode accept-edits --print-command "hi" 2>&1); rc=$?
+check "--read-only --mode accept-edits rejected (exit 1)" 1 "$rc" "cannot combine --read-only with --mode accept-edits" "$out"
+out=$("$DELEGATE" --allow-url --mode accept-edits --print-command "hi" 2>&1); rc=$?
+check "--allow-url --mode accept-edits rejected (exit 1)" 1 "$rc" "cannot combine --read-only/--allow-url with --mode accept-edits" "$out"
+out=$("$DELEGATE" --read-only --mode auto --print-command "hi" 2>&1); rc=$?
+check "--read-only --mode auto rejected (exit 1)" 1 "$rc" "cannot combine --read-only with --mode auto" "$out"
+out=$("$DELEGATE" --allow-url --mode auto --print-command "hi" 2>&1); rc=$?
+check "--allow-url --mode auto rejected (exit 1)" 1 "$rc" "cannot combine --read-only/--allow-url with --mode auto" "$out"
+out=$(STUB_SETTINGS_CAPABLE=1 STUB_MODE=args "$DELEGATE" --allow-url --mode plan "hi" 2>/dev/null); rc=$?
+check "--allow-url --mode plan stays valid (exit 0 + allowNonWorkspaceAccess:false)" 0 "$rc" '"allowNonWorkspaceAccess":false' "$out"
+check "--allow-url --mode plan forwards --mode plan" 0 "$rc" '--mode plan' "$out"
+
+out_auto_wn=$(STUB_MODE=args "$DELEGATE" --mode auto "implement the parser module" 2>&1); rc_auto_wn=$?
+if grep -qF "write grant" <<<"$out_auto_wn"; then
+  echo "FAIL: warned about missing write grant even with --mode auto"; FAIL=$((FAIL+1))
+else echo "ok: no write-warning when --mode auto is explicitly set"; PASS=$((PASS+1)); fi
+out_def_wn=$(STUB_MODE=args "$DELEGATE" "implement the parser module" 2>&1); rc_def_wn=$?
+if has 'will NOT touch your workspace' "$out_def_wn"; then
+  echo "FAIL: write-note still contains stale pre-1.5.7 'will NOT touch your workspace' claim"; FAIL=$((FAIL+1))
+else echo "ok: write-note explains 1.5.7+–1.5.16+ Auto mode without stale 'will NOT touch' claim"; PASS=$((PASS+1)); fi
+check "write-note mentions 1.5.16+ outside-workspace VCS-repo/additive writes" 0 "$rc_def_wn" "1.5.16+" "$out_def_wn"
+
+# 3. agy 1.5.14 Windows UNC, Win32 device, and NT object pre-stat rejection
+for unc_p in '\\\\evil\\share\\repo' '\\\\.\\pipe\\agy' '\\\\?\\C:\\repo' '\\??\\C:\\repo' '/??/C:/repo'; do
+  u_out=$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":"agy-delegate --dir \"" + sys.argv[1] + "\" \"hi\""}}))' "$unc_p" | "$GATE" 2>&1); u_rc=$?
+  if [ "$u_rc" -ne 2 ] || ! has 'UNC, Win32 device, and NT object paths' "$u_out"; then
+    echo "FAIL: gate did not pre-reject '$unc_p' as UNC/device/NT path: rc=$u_rc ($u_out)"; FAIL=$((FAIL+1))
+  else
+    PASS=$((PASS+1))
+  fi
+done
+echo "ok: gate rejects \\\\server\\share, \\\\.\\, \\\\?\\, \\??\\, and /??/ before realpath()"
+
+out=$(OSTYPE=msys gate_cmd_err 'agy-delegate --dir //evil/share/repo "hi"'); rc=$?
+check "gate (OSTYPE=msys): blocks 2-slash UNC //evil/share/repo before realpath()" 2 "$rc" "UNC, Win32 device, and NT object paths" "$out"
+out=$(MSYSTEM=MINGW64 gate_cmd_err 'agy-delegate --json-schema //evil/share/s.json "hi"'); rc=$?
+check "gate (MSYSTEM=MINGW64): blocks 2-slash UNC on --json-schema" 2 "$rc" "UNC, Win32 device, and NT object paths" "$out"
+( cd "$GATE_WS" && OSTYPE=msys python3 -c 'import json,sys; print(json.dumps({"cwd": sys.argv[1], "tool_input": {"command": "agy-delegate --dir \"///" + sys.argv[1].lstrip("/") + "/sub\" \"hi\""}}))' "$GATE_WS" | "$GATE" >/dev/null 2>&1 ); rc=$?
+check "gate (OSTYPE=msys): preserves POSIX 3-slash ///path inside cwd" 0 "$rc"
+
+out=$("$DELEGATE" --dir '\\evil\share\repo' --print-command "hi" 2>&1); rc=$?
+check "agy-delegate rejects \\\\evil\\share\\repo on --dir (exit 1)" 1 "$rc" "UNC or Win32 device path" "$out"
+out=$("$DELEGATE" --add-dir '/??/C:/repo' --print-command "hi" 2>&1); rc=$?
+check "agy-delegate rejects /??/C:/repo on --add-dir (exit 1)" 1 "$rc" "NT object path" "$out"
+out=$("$DELEGATE" --json-schema '\\.\pipe\schema' --print-command "hi" 2>&1); rc=$?
+check "agy-delegate rejects Win32 device path on --json-schema (exit 1)" 1 "$rc" "UNC or Win32 device path" "$out"
+out=$(OSTYPE=msys "$DELEGATE" --dir '//evil/share/repo' --print-command "hi" 2>&1); rc=$?
+check "agy-delegate (OSTYPE=msys) rejects //evil/share/repo (exit 1)" 1 "$rc" "UNC path" "$out"
+out=$(OSTYPE=msys "$DELEGATE" --dir '///tmp' --print-command "hi" 2>/dev/null); rc=$?
+check "agy-delegate (OSTYPE=msys) preserves POSIX 3-slash ///tmp" 0 "$rc" "--add-dir ///tmp" "$out"
+
+out=$("$HANDOFF" --dir '\\evil\share\repo' "do x" 2>&1); rc=$?
+check "agy-handoff rejects \\\\evil\\share\\repo BEFORE [ -d ] stat (exit 1)" 1 "$rc" "UNC or Win32 device path" "$out"
+out=$(MSYSTEM=MINGW64 "$HANDOFF" --dir '//evil/share/repo' "do x" 2>&1); rc=$?
+check "agy-handoff (MSYSTEM=MINGW64) rejects //evil/share/repo BEFORE [ -d ] stat (exit 1)" 1 "$rc" "UNC path" "$out"
+out=$("$HANDOFF" --dir '/??/C:/repo' "do x" 2>&1); rc=$?
+check "agy-handoff rejects /??/C:/repo BEFORE [ -d ] stat (exit 1)" 1 "$rc" "NT object path" "$out"
+
+# Pin 2-slash `//` UNC detection parity across validate-delegate-bash.sh (`is_windows_env`),
+# agy-delegate.sh (`on_windows_native`), and agy-handoff.sh (`on_windows_native`) using direct
+# self-contained invocations (no helper indirection across file slices):
+unc_parity_bad=0
+for env_spec in "win:OSTYPE=msys:MSYSTEM=" "win:OSTYPE=cygwin:MSYSTEM=" "win:OSTYPE=win32:MSYSTEM=" "win:OSTYPE=linux-gnu:MSYSTEM=MINGW64" "posix:OSTYPE=linux-gnu:MSYSTEM=" "posix:OSTYPE=darwin23:MSYSTEM="; do
+  exp_kind="${env_spec%%:*}"; rest="${env_spec#*:}"
+  ost_kv="${rest%%:*}"; msys_kv="${rest#*:}"
+  ost_v="${ost_kv#OSTYPE=}"; msys_v="${msys_kv#MSYSTEM=}"
+  g_out=$(printf '%s' '{"tool_input":{"command":"agy-delegate --dir //evil/share/repo \"hi\""}}' | env OSTYPE="$ost_v" MSYSTEM="$msys_v" "$ROOT/hooks/validate-delegate-bash.sh" 2>&1); g_rc=$?
+  d_out=$(env OSTYPE="$ost_v" MSYSTEM="$msys_v" "$ROOT/scripts/agy-delegate.sh" --dir '//evil/share/repo' --print-command "hi" 2>&1); d_rc=$?
+  h_out=$(env OSTYPE="$ost_v" MSYSTEM="$msys_v" "$ROOT/scripts/agy-handoff.sh" --dir '//evil/share/repo' "do x" 2>&1); h_rc=$?
+  g_unc=0; [ "$g_rc" -eq 2 ] && has 'UNC, Win32 device, and NT object paths' "$g_out" && g_unc=1
+  d_unc=0; [ "$d_rc" -eq 1 ] && has 'UNC path' "$d_out" && d_unc=1
+  h_unc=0; [ "$h_rc" -eq 1 ] && has 'UNC path' "$h_out" && h_unc=1
+  want_unc=0; [ "$exp_kind" = "win" ] && want_unc=1
+  if [ "$g_unc" -ne "$want_unc" ] || [ "$d_unc" -ne "$want_unc" ] || [ "$h_unc" -ne "$want_unc" ]; then
+    echo "FAIL: // UNC parity drift for $env_spec: want=$want_unc gate=$g_unc(rc=$g_rc) delegate=$d_unc(rc=$d_rc) handoff=$h_unc(rc=$h_rc)"; unc_parity_bad=1; FAIL=$((FAIL+1))
+  fi
+done
+[ "$unc_parity_bad" -eq 0 ] && { echo "ok: validate-delegate-bash, agy-delegate, and agy-handoff agree on // UNC classification across OSTYPE/MSYSTEM"; PASS=$((PASS+1)); }
+
+# 4. Date-aware effective_from pricing transitions (2026-12-01 Carbon/Argon, 2027-01-01 Flash 3.8)
+cc_cb_nov=$(AGY_PRICING_DATE=2026-11-30 STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier carbon "hi" 2>/dev/null)
+check "agy-cost-compare --tier carbon uses intro 10.00 through 2026-11-30" 0 "$?" "10.00" "$cc_cb_nov"
+cc_cb_dec=$(AGY_PRICING_DATE=2026-12-01 STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier carbon "hi" 2>/dev/null)
+check "agy-cost-compare --tier carbon switches to standard 20.00 on 2026-12-01" 0 "$?" "20.00" "$cc_cb_dec"
+cc_ar_dec=$(AGY_PRICING_DATE=2026-12-01 STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier argon "hi" 2>/dev/null)
+check "agy-cost-compare --tier argon switches to standard 20.00 on 2026-12-01" 0 "$?" "20.00" "$cc_ar_dec"
+cc_fb_dec=$(AGY_PRICING_DATE=2026-12-01 STUB_MODE=text STUB_REJECT_MODEL="$DEF_PRO" "$ROOT/scripts/agy-cost-compare.sh" --tier pro "hi" 2>/dev/null)
+check "agy-cost-compare --tier pro Neon->Carbon fallback prices at 20.00 on 2026-12-01" 0 "$?" "20.00" "$cc_fb_dec"
+cc_f38_dec=$(AGY_PRICING_DATE=2026-12-01 STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier flash-38 "hi" 2>/dev/null)
+check "agy-cost-compare --tier flash-38 keeps promo 3.75 on 2026-12-01" 0 "$?" "3.75" "$cc_f38_dec"
+cc_f38_jan=$(AGY_PRICING_DATE=2027-01-01 STUB_MODE=text "$ROOT/scripts/agy-cost-compare.sh" --tier flash-38 "hi" 2>/dev/null)
+check "agy-cost-compare --tier flash-38 switches to standard 7.50 on 2027-01-01" 0 "$?" "7.50" "$cc_f38_jan"
+
+# 5. agy-trace.sh >500 conversations + spaces in $BRAIN (os.scandir helper) & doctor.sh pluginControls + Keychain hint
+BIGBRAIN="$TMP/brain with spaces"
+python3 - "$BIGBRAIN" <<'PY'
+import os, sys
+base = sys.argv[1]
+t0 = 1700000000
+for i in range(550):
+    d = os.path.join(base, f"conv-{i:04d}", ".system_generated", "logs")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "transcript.jsonl")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(f'{{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","content":"run-{i:04d}"}}\n')
+    os.utime(p, (t0 + i, t0 + i))
+PY
+tr_last=$(AGY_BRAIN_DIR="$BIGBRAIN" "$TRACE" --last 2>&1); tr_last_rc=$?
+check "agy-trace --last across 550 conversations + spaced BRAIN resolves newest conv-0549" 0 "$tr_last_rc" "run-0549" "$tr_last"
+tr_list=$(AGY_BRAIN_DIR="$BIGBRAIN" "$TRACE" --list 3 2>&1); tr_list_rc=$?
+check "agy-trace --list 3 across 550 conversations lists conv-0549 first" 0 "$tr_list_rc" "conv-0549" "$tr_list"
+check "agy-trace --list 3 across 550 conversations lists conv-0547 third" 0 "$tr_list_rc" "conv-0547" "$tr_list"
+if has 'conv-0546' "$tr_list"; then
+  echo "FAIL: agy-trace --list 3 returned more than 3 conversations"; FAIL=$((FAIL+1))
+else echo "ok: agy-trace --list 3 honors exact limit across >500 conversations"; PASS=$((PASS+1)); fi
+
+cat > "$TMP/admin_plugins_off.json" <<'JSON'
+{
+  // MDM comment line
+  "pluginControls": {"pluginsDisabled": true, "marketplaceDisabled": true}
+}
+JSON
+doc_pc_out="$(HOME="$DOC159_H" AGY_ADMIN_SETTINGS_PATH="$TMP/admin_plugins_off.json" AGY_TIER_CACHE_DIR="$DOC159_C" PATH="$DOC159:$PATH" bash "$ROOT/scripts/doctor.sh" 2>&1)"
+check "doctor surfaces pluginControls.pluginsDisabled=true warning" 0 0 "pluginControls.pluginsDisabled=true" "$doc_pc_out"
+check "doctor notes built-in plugins stay active on agy 1.5.16+" 0 0 "built-in plugins stay active on agy 1.5.16+" "$doc_pc_out"
+
+DOC_UNAUTH="$TMP/doc-unauth"; mkdir -p "$DOC_UNAUTH"
+cat > "$DOC_UNAUTH/agy" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = --version ] && { echo "1.5.16"; exit 0; }
+[ "$1" = models ] && exit 0
+exit 0
+STUB
+chmod +x "$DOC_UNAUTH/agy"
+doc_kc_out="$(HOME="$DOC159_H" PATH="$DOC_UNAUTH:$PATH" bash "$ROOT/scripts/doctor.sh" 2>&1 || true)"
+check "doctor unauthenticated hint notes agy 1.5.16+ macOS SSH unlocked Keychain reuse" 0 0 "unlocked login Keychain" "$doc_kc_out"
+
+echo "== v0.32.0–v0.32.2 Consumer OAuth Policy Guard (Default-Allow + Opt-In Block) & agy 1.5.17–1.5.20 Catch-Up =="
+
+# Helper to invoke agy_detect_auth_route cleanly in an isolated subshell
+detect_route() { # $1=home, $2=custom_settings (optional), env vars passed by caller
+  HOME="$1" bash -c '. "$2/scripts/lib/auth-check.sh"; agy_detect_auth_route "${3:-}"' _ "$1" "$ROOT" "${2:-}"
+}
+
+# 1. scripts/lib/auth-check.sh state machine & precedence matrix
+AH_EMPTY="$TMP/ah-empty"; mkdir -p "$AH_EMPTY"
+r="$(detect_route "$AH_EMPTY")"
+check "auth-check: fresh empty HOME -> unknown/none" 0 0 "$(printf 'unknown\tnone\tnone')" "$r"
+
+# Consumer file token
+AH_CONS="$TMP/ah-cons"; mkdir -p "$AH_CONS/.gemini/antigravity-cli/cache"
+printf '{"token":{"access_token":"redacted-test"},"auth_method":"consumer"}\n' \
+  > "$AH_CONS/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(detect_route "$AH_CONS")"
+check "auth-check: consumer file token -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+# Legacy file token fixture without top-level "token" dict -> ignored (unknown/none)
+AH_LEG="$TMP/ah-legacy"; mkdir -p "$AH_LEG/.gemini/antigravity-cli"
+printf '{"access_token":"tok1","auth_method":"consumer"}\n' \
+  > "$AH_LEG/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(detect_route "$AH_LEG")"
+check "auth-check: legacy token fixture without token dict -> unknown/none" 0 0 "$(printf 'unknown\tnone\tnone')" "$r"
+
+# Empty token dict -> ignored
+AH_ETOK="$TMP/ah-empty-tok"; mkdir -p "$AH_ETOK/.gemini/antigravity-cli"
+printf '{"token":{},"auth_method":"consumer"}\n' \
+  > "$AH_ETOK/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(detect_route "$AH_ETOK")"
+check "auth-check: empty token dict -> unknown/none" 0 0 "$(printf 'unknown\tnone\tnone')" "$r"
+
+# GCP & WIF file tokens
+AH_GCP="$TMP/ah-gcp"; mkdir -p "$AH_GCP/.gemini/antigravity-cli"
+printf '{"token":{"access_token":"redacted-test"},"auth_method":"gcp"}\n' \
+  > "$AH_GCP/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(detect_route "$AH_GCP")"
+check "auth-check: gcp file token -> gcp/high" 0 0 "$(printf 'gcp\thigh\toauth_token_file')" "$r"
+
+AH_WIF="$TMP/ah-wif"; mkdir -p "$AH_WIF/.gemini/antigravity-cli"
+printf '{"token":{"access_token":"redacted-test"},"auth_method":"consumer","wif_provider":"projects/123/locations/global/workloadIdentityPools/p/providers/pr"}\n' \
+  > "$AH_WIF/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(detect_route "$AH_WIF")"
+check "auth-check: non-empty wif_provider -> wif/high" 0 0 "$(printf 'wif\thigh\toauth_token_file')" "$r"
+
+# Synced-dotfile conflict: consumer file token + onboarding previousAuthMethod=gcp -> downgraded to unknown_oauth/low
+AH_CONF="$TMP/ah-conflict"; mkdir -p "$AH_CONF/.gemini/antigravity-cli/cache"
+printf '{"token":{"access_token":"redacted-test"},"auth_method":"consumer"}\n' \
+  > "$AH_CONF/.gemini/antigravity-cli/antigravity-oauth-token"
+printf '{"previousAuthMethod":"gcp"}\n' > "$AH_CONF/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(detect_route "$AH_CONF")"
+check "auth-check: consumer file token + onboarding previousAuthMethod=gcp -> unknown_oauth/low" 0 0 "$(printf 'unknown_oauth\tlow\toauth_token_file_conflict')" "$r"
+
+# Precedence over consumer file token: MDM gateway > env gateway > user config gateway > ADC > modelProvider:gemini
+cat > "$TMP/ah-mdm-on.json" <<'JSON'
+{
+  // MDM gateway active
+  "gateway": {"url": "https://gw.example.internal"}
+}
+JSON
+r="$(AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-on.json" detect_route "$AH_CONS")"
+check "auth-check: MDM gateway overrides consumer token -> gateway/high" 0 0 "$(printf 'gateway\thigh\tadmin_settings')" "$r"
+
+cat > "$TMP/ah-mdm-off.json" <<'JSON'
+{"gateway": {"url": "https://gw.example.internal", "enabled": false}}
+JSON
+AH_GW_CFG="$TMP/ah-gw-cfg"; mkdir -p "$AH_GW_CFG/.gemini/config" "$AH_GW_CFG/.gemini/antigravity-cli"
+printf '{"gateway":{"url":"https://user-gw.example"}}\n' > "$AH_GW_CFG/.gemini/config/config.json"
+printf '{"token":{"access_token":"redacted-test"},"auth_method":"consumer"}\n' \
+  > "$AH_GW_CFG/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-off.json" AGY_LLM_GATEWAY_URL="https://env-gw.example" detect_route "$AH_GW_CFG")"
+check "auth-check: MDM gateway.enabled=false disables env & user config gateway -> falls through to consumer" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+r="$(AGY_LLM_GATEWAY_URL="https://env-gw.example" detect_route "$AH_CONS")"
+check "auth-check: env gateway overrides consumer token -> gateway/high" 0 0 "$(printf 'gateway\thigh\tenv')" "$r"
+
+r="$(AGY_GATEWAY_URL="https://legacy-gw.example" detect_route "$AH_CONS")"
+check "auth-check: legacy AGY_GATEWAY_URL overrides consumer token -> gateway/high" 0 0 "$(printf 'gateway\thigh\tenv')" "$r"
+
+r="$(detect_route "$AH_GW_CFG")"
+check "auth-check: user config.json gateway overrides consumer token -> gateway/high" 0 0 "$(printf 'gateway\thigh\tuser_config')" "$r"
+
+printf '{"gateway":{"url":"https://user-gw.example","enabled":false}}\n' > "$AH_GW_CFG/.gemini/config/config.json"
+r="$(detect_route "$AH_GW_CFG")"
+check "auth-check: user config.json gateway.enabled=false falls through to consumer" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+# AGY_ADC_AUTH: true|1|on (trimmed, case-insensitive) — NOT yes!
+for _tv in "true" "1" "on" "  ON  " "TrUe"; do
+  r="$(AGY_ADC_AUTH="$_tv" detect_route "$AH_CONS")"
+  check "auth-check: AGY_ADC_AUTH='$_tv' -> adc/high" 0 0 "$(printf 'adc\thigh\tAGY_ADC_AUTH')" "$r"
+done
+r="$(AGY_ADC_AUTH="yes" detect_route "$AH_CONS")"
+check "auth-check: AGY_ADC_AUTH='yes' is NOT accepted by agy -> falls through to consumer" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+# modelProvider:"gemini" via inline --settings, file --settings, and settings.json; bare GEMINI_API_KEY does NOT bypass
+r="$(detect_route "$AH_CONS" '{"modelProvider":"gemini"}')"
+check "auth-check: inline --settings modelProvider=gemini -> gemini_api_key/high" 0 0 "$(printf 'gemini_api_key\thigh\t--settings')" "$r"
+
+printf '{"modelProvider":"gemini"}\n' > "$TMP/custom-gemini-settings.json"
+r="$(detect_route "$AH_CONS" "$TMP/custom-gemini-settings.json")"
+check "auth-check: file --settings modelProvider=gemini -> gemini_api_key/high" 0 0 "$(printf 'gemini_api_key\thigh\t--settings')" "$r"
+
+AH_GKEY="$TMP/ah-gkey"; mkdir -p "$AH_GKEY/.gemini/antigravity-cli"
+printf '{"modelProvider":"gemini"}\n' > "$AH_GKEY/.gemini/antigravity-cli/settings.json"
+printf '{"token":{"access_token":"redacted-test"},"auth_method":"consumer"}\n' \
+  > "$AH_GKEY/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(detect_route "$AH_GKEY")"
+check "auth-check: settings.json modelProvider=gemini -> gemini_api_key/high" 0 0 "$(printf 'gemini_api_key\thigh\tsettings.json')" "$r"
+
+r="$(detect_route "$AH_GKEY" '{"modelProvider":"other"}')"
+check "auth-check: --settings modelProvider=other overrides settings.json gemini -> consumer" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+r="$(GEMINI_API_KEY="sk-dummy" detect_route "$AH_CONS")"
+check "auth-check: bare GEMINI_API_KEY without modelProvider=gemini -> still consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+# OS Keyring fallback via cache/onboarding.json + cli.log tie-breaker
+AH_ONB="$TMP/ah-onb"; mkdir -p "$AH_ONB/.gemini/antigravity-cli/cache"
+
+printf '{"previousAuthMethod":"gcp","consumerOnboardingComplete":true}\n' > "$AH_ONB/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: onboarding previousAuthMethod=gcp beats old consumerOnboardingComplete -> gcp/high" 0 0 "$(printf 'gcp\thigh\tonboarding.json')" "$r"
+
+printf '{"previousAuthMethod":"wif"}\n' > "$AH_ONB/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: onboarding previousAuthMethod=wif -> wif/high" 0 0 "$(printf 'wif\thigh\tonboarding.json')" "$r"
+
+printf '{"enterpriseOnboardingComplete":true,"consumerOnboardingComplete":false,"onboardingComplete":false,"previousAuthMethod":""}\n' > "$AH_ONB/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: onboarding enterprise-only with empty previousAuthMethod -> gcp/high" 0 0 "$(printf 'gcp\thigh\tonboarding.json')" "$r"
+
+printf '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"previousAuthMethod":""}\n' > "$AH_ONB/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: onboarding consumer-only (OS keyring host) -> consumer/high" 0 0 "$(printf 'consumer\thigh\tonboarding.json')" "$r"
+
+printf '{"onboardingComplete":true}\n' > "$AH_ONB/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: legacy onboardingComplete-only -> consumer/high" 0 0 "$(printf 'consumer\thigh\tonboarding.json')" "$r"
+
+# File-only host (keyring-unavailable marker OR AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true|1|on) + absent file token -> unknown/none
+r="$(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true detect_route "$AH_ONB")"
+check "auth-check: file-only env + absent file token -> unknown/none (logged out)" 0 0 "$(printf 'unknown\tnone\tfile_storage_no_token')" "$r"
+: > "$AH_ONB/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: keyring-unavailable marker + absent file token -> unknown/none (logged out)" 0 0 "$(printf 'unknown\tnone\tfile_storage_no_token')" "$r"
+rm -f "$AH_ONB/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable"
+
+# Mixed history + cli.log tie-breaker
+printf '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true,"previousAuthMethod":""}\n' > "$AH_ONB/.gemini/antigravity-cli/cache/onboarding.json"
+rm -f "$AH_ONB/.gemini/antigravity-cli/cli.log"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: mixed onboarding with no cli.log -> unknown_oauth/low" 0 0 "$(printf 'unknown_oauth\tlow\tonboarding.json')" "$r"
+
+printf '2026-11-30 INFO applyAuthResult: authMethod=consumer\n2026-11-30 INFO applyAuthResult: authMethod=gcp project=p1\n' > "$AH_ONB/.gemini/antigravity-cli/cli.log"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: mixed onboarding + cli.log latest gcp -> gcp/medium" 0 0 "$(printf 'gcp\tmedium\tcli.log')" "$r"
+
+printf '2026-11-30 INFO applyAuthResult: authMethod=gcp\n2026-11-30 INFO applyAuthResult: authMethod=consumer\n' > "$AH_ONB/.gemini/antigravity-cli/cli.log"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: mixed onboarding + cli.log latest consumer -> consumer/high" 0 0 "$(printf 'consumer\thigh\tcli.log')" "$r"
+
+printf '2026-11-30 INFO applyAuthResult: authMethod=adc\n' > "$AH_ONB/.gemini/antigravity-cli/cli.log"
+r="$(detect_route "$AH_ONB")"
+check "auth-check: mixed onboarding + cli.log adc -> unknown_oauth/low" 0 0 "$(printf 'unknown_oauth\tlow\tonboarding.json')" "$r"
+
+# 2. agy-delegate.sh default-allow Consumer OAuth, opt-in AGY_BLOCK_CONSUMER_OAUTH=1, override, dry-run, and runtime ToS 403
+CONS_CNT="$TMP/cons-cnt"; rm -f "$CONS_CNT"
+
+# Default (AGY_BLOCK_CONSUMER_OAUTH unset): Consumer OAuth passes cleanly with zero block and zero stderr warning
+out_def_err="$TMP/cons-def-err"; rm -f "$out_def_err"
+out=$(HOME="$AH_CONS" STUB_MODE=text "$DELEGATE" "hi" 2>"$out_def_err"); rc=$?
+check "agy-delegate allows Consumer OAuth file token by default -> exit 0 + STUB_OK" 0 "$rc" "STUB_OK" "$out"
+def_err="$(cat "$out_def_err" 2>/dev/null || true)"
+if [ -n "$def_err" ]; then
+  echo "FAIL: agy-delegate emitted unexpected stderr on Consumer OAuth by default: $def_err"; FAIL=$((FAIL+1))
+else echo "ok: agy-delegate emits zero stderr warnings for Consumer OAuth by default"; PASS=$((PASS+1)); fi
+
+# Non-truthy AGY_BLOCK_CONSUMER_OAUTH=yes does NOT block (only 1|true|on)
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=yes STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate allows Consumer OAuth when AGY_BLOCK_CONSUMER_OAUTH=yes (only 1|true|on)" 0 "$rc" "STUB_OK" "$out"
+
+# Opt-in AGY_BLOCK_CONSUMER_OAUTH=1|true|on blocks synchronously with exit 11 + zero agy calls
+rm -f "$CONS_CNT"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$CONS_CNT" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate blocks Consumer OAuth when AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11 + CONSUMER_OAUTH_BLOCKED" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+check "agy-delegate block message cites AGY_BLOCK_CONSUMER_OAUTH=1 and gemini-api-cli remediation" 11 "$rc" "gemini-api-cli" "$out"
+check "agy-delegate block message names AGY_BLOCK_CONSUMER_OAUTH policy" 11 "$rc" "AGY_BLOCK_CONSUMER_OAUTH" "$out"
+if [ -e "$CONS_CNT" ]; then
+  echo "FAIL: agy-delegate invoked agy despite AGY_BLOCK_CONSUMER_OAUTH=1 (calls=$(cat "$CONS_CNT"))"; FAIL=$((FAIL+1))
+else echo "ok: agy-delegate makes ZERO agy calls when AGY_BLOCK_CONSUMER_OAUTH=1 blocks"; PASS=$((PASS+1)); fi
+
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=true STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate blocks Consumer OAuth when AGY_BLOCK_CONSUMER_OAUTH=true -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=on STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate blocks Consumer OAuth when AGY_BLOCK_CONSUMER_OAUTH=on -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+
+# --print-command dry run is NOT blocked even when AGY_BLOCK_CONSUMER_OAUTH=1
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$DELEGATE" --print-command "hi" 2>&1); rc=$?
+check "agy-delegate --print-command skips AGY_BLOCK_CONSUMER_OAUTH=1 block (exit 0)" 0 "$rc" "agy --model" "$out"
+
+# Human-only override AGY_ALLOW_CONSUMER_OAUTH=1|true|on overrides AGY_BLOCK_CONSUMER_OAUTH=1 (yes does NOT!)
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ALLOW_CONSUMER_OAUTH=1 STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate allows Consumer OAuth when AGY_ALLOW_CONSUMER_OAUTH=1 overrides AGY_BLOCK_CONSUMER_OAUTH=1" 0 "$rc" "STUB_OK" "$out"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ALLOW_CONSUMER_OAUTH=yes STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate still blocks when AGY_BLOCK_CONSUMER_OAUTH=1 and AGY_ALLOW_CONSUMER_OAUTH=yes (only 1|true|on)" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+
+# Subagent security gate blocks env bypass shapes for both AGY_ALLOW_CONSUMER_OAUTH and AGY_BLOCK_CONSUMER_OAUTH with exact reasons
+out=$(gate_cmd_err 'AGY_ALLOW_CONSUMER_OAUTH=1 agy-delegate "hi"'); rc=$?
+check "gate: blocks inline AGY_ALLOW_CONSUMER_OAUTH=1 env prefix (exact reason)" 2 "$rc" "the first command is not agy-delegate, agy-job or agy-handoff" "$out"
+out=$(gate_cmd_err 'env AGY_ALLOW_CONSUMER_OAUTH=1 agy-delegate "hi"'); rc=$?
+check "gate: blocks 'env AGY_ALLOW_CONSUMER_OAUTH=1' wrapper bypass (exact reason)" 2 "$rc" "the first command is not agy-delegate, agy-job or agy-handoff" "$out"
+out=$(gate_cmd_err 'export AGY_ALLOW_CONSUMER_OAUTH=1; agy-delegate "hi"'); rc=$?
+check "gate: blocks 'export AGY_ALLOW_CONSUMER_OAUTH=1; ...' chaining bypass (exact reason)" 2 "$rc" "unquoted ';' (command separator)" "$out"
+out=$(gate_cmd_err 'AGY_BLOCK_CONSUMER_OAUTH=0 agy-delegate "hi"'); rc=$?
+check "gate: blocks inline AGY_BLOCK_CONSUMER_OAUTH=0 env prefix (exact reason)" 2 "$rc" "the first command is not agy-delegate, agy-job or agy-handoff" "$out"
+out=$(gate_cmd_err 'env -u AGY_BLOCK_CONSUMER_OAUTH agy-delegate "hi"'); rc=$?
+check "gate: blocks 'env -u AGY_BLOCK_CONSUMER_OAUTH' wrapper bypass (exact reason)" 2 "$rc" "the first command is not agy-delegate, agy-job or agy-handoff" "$out"
+out=$(gate_cmd_err 'unset AGY_BLOCK_CONSUMER_OAUTH; agy-delegate "hi"'); rc=$?
+check "gate: blocks 'unset AGY_BLOCK_CONSUMER_OAUTH; ...' chaining bypass (exact reason)" 2 "$rc" "unquoted ';' (command separator)" "$out"
+
+# Compliant routes pass under AGY_BLOCK_CONSUMER_OAUTH=1 even when Consumer OAuth file token exists on disk
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ADC_AUTH=true STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate allows AGY_ADC_AUTH=true under AGY_BLOCK_CONSUMER_OAUTH=1 even when consumer token exists" 0 "$rc" "STUB_OK" "$out"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ADC_AUTH=yes STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate blocks AGY_ADC_AUTH=yes under AGY_BLOCK_CONSUMER_OAUTH=1 when consumer token exists" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 GEMINI_API_KEY="sk-dummy" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate blocks bare GEMINI_API_KEY without modelProvider=gemini under AGY_BLOCK_CONSUMER_OAUTH=1" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_SETTINGS_CAPABLE=1 STUB_MODE=text "$DELEGATE" --settings '{"modelProvider":"gemini"}' "hi" 2>&1); rc=$?
+check "agy-delegate allows --settings modelProvider=gemini over consumer token under AGY_BLOCK_CONSUMER_OAUTH=1" 0 "$rc" "STUB_OK" "$out"
+
+# OS keyring consumer-only onboarding.json: allowed by default; blocks under AGY_BLOCK_CONSUMER_OAUTH=1; ambiguous unknown_oauth never blocks
+AH_ONB_CONS="$TMP/ah-onb-cons"; mkdir -p "$AH_ONB_CONS/.gemini/antigravity-cli/cache"
+printf '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"previousAuthMethod":""}\n' > "$AH_ONB_CONS/.gemini/antigravity-cli/cache/onboarding.json"
+out=$(HOME="$AH_ONB_CONS" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate allows OS-keyring consumer-only onboarding.json by default -> exit 0" 0 "$rc" "STUB_OK" "$out"
+rm -f "$CONS_CNT"
+out=$(HOME="$AH_ONB_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$CONS_CNT" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate blocks OS-keyring consumer-only onboarding.json under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+[ ! -e "$CONS_CNT" ] && { echo "ok: OS-keyring consumer block makes ZERO agy calls"; PASS=$((PASS+1)); } || { echo "FAIL: OS-keyring block invoked agy"; FAIL=$((FAIL+1)); }
+
+AH_ONB_AMB="$TMP/ah-onb-amb"; mkdir -p "$AH_ONB_AMB/.gemini/antigravity-cli/cache"
+printf '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true,"previousAuthMethod":""}\n' > "$AH_ONB_AMB/.gemini/antigravity-cli/cache/onboarding.json"
+out=$(HOME="$AH_ONB_AMB" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy-delegate does NOT block ambiguous unknown_oauth even under AGY_BLOCK_CONSUMER_OAUTH=1 (exit 0)" 0 "$rc" "STUB_OK" "$out"
+
+# Runtime HTTP 403 ToS violation -> exit 11 TOS_BLOCKED (non-retryable, Antigravity-only scope + appeal path); prose mention stays exit 0
+out=$(STUB_JSON_CAPABLE=1 STUB_MODE=tos_403 "$DELEGATE" "hi" 2>&1); rc=$?
+check "runtime ToS 403 ('violation of Terms of Service') -> exit 11 + TOS_BLOCKED" 11 "$rc" '"status":"TOS_BLOCKED"' "$out"
+check "runtime ToS 403 is non-retryable (retry empty)" 11 "$rc" '"retry":""' "$out"
+check "runtime ToS 403 message notes Antigravity-only appeal scope" 11 "$rc" "appeal path" "$out"
+out=$(STUB_MODE=tos_403_alt "$DELEGATE" "hi" 2>&1); rc=$?
+check "runtime ToS 403 ('Terms of Service violation') -> exit 11 + TOS_BLOCKED" 11 "$rc" '"status":"TOS_BLOCKED"' "$out"
+out=$(STUB_JSON_CAPABLE=1 STUB_MODE=json_reply_mentions_tos "$DELEGATE" "explain tos" 2>/dev/null); rc=$?
+check "model reply quoting 'violation of Terms of Service' stays exit 0" 0 "$rc" "JSONBODY" "$out"
+
+# 3. agy-handoff.sh default-allow Consumer OAuth & opt-in AGY_BLOCK_CONSUMER_OAUTH=1 pre-flight guard (BEFORE --background & agy --new-project)
+hreset
+out=$(HOME="$AH_CONS" STUB_JSON_CAPABLE=1 STUB_MODE=json_ok "$HANDOFF" --dir "$HREPO" --new-project off --verify "$TMP/vfy.sh" "do x" 2>&1); rc=$?
+check "agy-handoff allows Consumer OAuth by default -> exit 0 + PASS" 0 "$rc" "PASS" "$out"
+
+hreset
+HO_CNT="$TMP/ho-cons-cnt"; rm -f "$HO_CNT" "$TMP/vcount"
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$HO_CNT" STUB_MODE=json_ok "$HANDOFF" --dir "$HREPO" --verify "$TMP/vfy.sh" "do x" 2>&1); rc=$?
+check "agy-handoff blocks Consumer OAuth under AGY_BLOCK_CONSUMER_OAUTH=1 before agy --new-project -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+if [ -e "$HO_CNT" ] || [ -e "$TMP/vcount" ]; then
+  echo "FAIL: agy-handoff invoked agy or verify despite AGY_BLOCK_CONSUMER_OAUTH=1"; FAIL=$((FAIL+1))
+else echo "ok: agy-handoff makes ZERO agy calls (no --new-project) and ZERO verify calls on opt-in block"; PASS=$((PASS+1)); fi
+
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$HANDOFF" --dir "$HREPO" --print-command "do x" 2>&1); rc=$?
+check "agy-handoff --print-command skips AGY_BLOCK_CONSUMER_OAUTH=1 block (exit 0)" 0 "$rc" "agy-handoff plan" "$out"
+
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$HO_CNT" "$HANDOFF" --dir "$HREPO" --background --verify "$TMP/vfy.sh" "do x" 2>&1); rc=$?
+check "agy-handoff --background fails fast with exit 11 under AGY_BLOCK_CONSUMER_OAUTH=1" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+
+hreset
+out=$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ALLOW_CONSUMER_OAUTH=1 STUB_JSON_CAPABLE=1 STUB_MODE=json_ok "$HANDOFF" --dir "$HREPO" --new-project off --verify "$TMP/vfy.sh" "do x" 2>&1); rc=$?
+check "agy-handoff succeeds when AGY_ALLOW_CONSUMER_OAUTH=1 overrides AGY_BLOCK_CONSUMER_OAUTH=1" 0 "$rc" "PASS" "$out"
+
+# 4. doctor.sh & hooks/check-agy.sh default-allow vs opt-in AGY_BLOCK_CONSUMER_OAUTH=1 checks
+DOC_DEF_OUT="$(HOME="$AH_CONS" bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_def_rc=$?
+check "doctor passes (rc=0) with ok on Consumer OAuth file token by default" 0 "$doc_def_rc" "✓ auth route: consumer OAuth" "$DOC_DEF_OUT"
+check "doctor default consumer OAuth message mentions AGY_BLOCK_CONSUMER_OAUTH=1 opt-in" 0 "$doc_def_rc" "AGY_BLOCK_CONSUMER_OAUTH=1" "$DOC_DEF_OUT"
+
+DOC_DEF_KR_OUT="$(HOME="$AH_ONB_CONS" bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_def_kr_rc=$?
+check "doctor passes (rc=0) with ok on OS-keyring consumer-only onboarding by default" 0 "$doc_def_kr_rc" "✓ auth route: consumer OAuth" "$DOC_DEF_KR_OUT"
+
+DOC_DEF_AMB_OUT="$(HOME="$AH_ONB_AMB" bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_def_amb_rc=$?
+check "doctor passes (rc=0) with ok on ambiguous unknown_oauth by default (no false alarm)" 0 "$doc_def_amb_rc" "✓ auth route: OAuth login" "$DOC_DEF_AMB_OUT"
+if has '⚠ auth route:' "$DOC_DEF_AMB_OUT"; then
+  echo "FAIL: doctor warned on unknown_oauth when AGY_BLOCK_CONSUMER_OAUTH is unset: $DOC_DEF_AMB_OUT"; FAIL=$((FAIL+1))
+else echo "ok: doctor does not warn on unknown_oauth when AGY_BLOCK_CONSUMER_OAUTH is unset"; PASS=$((PASS+1)); fi
+
+DOC_AUTH_OUT="$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_auth_rc=$?
+check "doctor fails (rc=1) on Consumer OAuth file token when AGY_BLOCK_CONSUMER_OAUTH=1" 1 "$doc_auth_rc" "Consumer OAuth detected" "$DOC_AUTH_OUT"
+
+DOC_OV_OUT="$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ALLOW_CONSUMER_OAUTH=1 bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_ov_rc=$?
+check "doctor passes (rc=0) with override warn when AGY_ALLOW_CONSUMER_OAUTH=1 overrides AGY_BLOCK_CONSUMER_OAUTH=1" 0 "$doc_ov_rc" "overridden by AGY_ALLOW_CONSUMER_OAUTH=1" "$DOC_OV_OUT"
+
+DOC_KEYRING_OUT="$(HOME="$AH_ONB_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_kr_rc=$?
+check "doctor fails (rc=1) on OS-keyring consumer-only onboarding when AGY_BLOCK_CONSUMER_OAUTH=1 and authenticated" 1 "$doc_kr_rc" "Consumer OAuth detected" "$DOC_KEYRING_OUT"
+
+# Post-/logout safety: OS-keyring consumer-only onboarding + unauthenticated agy (empty MODELS) -> NO Consumer OAuth bad() even with AGY_BLOCK_CONSUMER_OAUTH=1
+DOC_LOGOUT_OUT="$(HOME="$AH_ONB_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 PATH="$DOC_UNAUTH:$PATH" bash "$ROOT/scripts/doctor.sh" 2>&1 || true)"
+if has 'Consumer OAuth detected' "$DOC_LOGOUT_OUT"; then
+  echo "FAIL: doctor emitted Consumer OAuth bad() post-/logout when MODELS is empty: $DOC_LOGOUT_OUT"; FAIL=$((FAIL+1))
+else echo "ok: doctor suppresses Consumer OAuth bad() post-/logout when MODELS is empty"; PASS=$((PASS+1)); fi
+check "doctor emits helpful prior-onboarding info post-/logout" 0 0 "prior Consumer OAuth onboarding history" "$DOC_LOGOUT_OUT"
+
+DOC_AMB_OUT="$(HOME="$AH_ONB_AMB" AGY_BLOCK_CONSUMER_OAUTH=1 bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_amb_rc=$?
+check "doctor warns (rc=0) on ambiguous unknown_oauth when AGY_BLOCK_CONSUMER_OAUTH=1" 0 "$doc_amb_rc" "could not be determined" "$DOC_AMB_OUT"
+
+DOC_BARE_KEY="$(HOME="$AH_GCP" GEMINI_API_KEY="sk-dummy" bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_bk_rc=$?
+check "doctor warns on bare GEMINI_API_KEY without modelProvider=gemini" 0 "$doc_bk_rc" 'does not set "modelProvider": "gemini"' "$DOC_BARE_KEY"
+
+DOC_ADC_ON="$(HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ADC_AUTH=on bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_adc_rc=$?
+check "doctor passes (rc=0) with ok on AGY_ADC_AUTH=on" 0 "$doc_adc_rc" "Vertex AI Application Default Credentials" "$DOC_ADC_ON"
+
+DOC_ADC_YES="$(HOME="$AH_EMPTY" AGY_ADC_AUTH=yes bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_adcy_rc=$?
+check "doctor warns on unrecognized AGY_ADC_AUTH=yes (not accepted by agy)" 0 "$doc_adcy_rc" "not recognized by agy" "$DOC_ADC_YES"
+
+DOC_GCP_OK="$(HOME="$AH_GCP" bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_gcp_rc=$?
+check "doctor passes (rc=0) with ok on GCP OAuth file token" 0 "$doc_gcp_rc" "Google Cloud OAuth" "$DOC_GCP_OK"
+
+DOC_GKEY_OK="$(HOME="$AH_GKEY" GEMINI_API_KEY="sk-dummy" bash "$ROOT/scripts/doctor.sh" 2>&1)"; doc_gk_rc=$?
+check "doctor passes (rc=0) with ok on modelProvider=gemini + GEMINI_API_KEY" 0 "$doc_gk_rc" "Gemini API key" "$DOC_GKEY_OK"
+
+# hooks/check-agy.sh: quiet on Consumer OAuth by default; non-blocking stderr warning (exit 0) ONLY when AGY_BLOCK_CONSUMER_OAUTH=1
+ck_def=$( { HOME="$AH_CONS" "$HOOKS/check-agy.sh" >/dev/null; } 2>&1 ); ck_def_rc=$?
+if [ "$ck_def_rc" -eq 0 ] && [ -z "$ck_def" ]; then
+  echo "ok: check-agy silent on Consumer OAuth by default (exit 0)"; PASS=$((PASS+1))
+else echo "FAIL: check-agy emitted output on Consumer OAuth by default (rc=$ck_def_rc, err=$ck_def)"; FAIL=$((FAIL+1)); fi
+
+ck_err=$( { HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$HOOKS/check-agy.sh" >/dev/null; } 2>&1 ); ck_rc=$?
+check "check-agy warns on Consumer OAuth when AGY_BLOCK_CONSUMER_OAUTH=1 while exiting 0" 0 "$ck_rc" "Consumer OAuth detected" "$ck_err"
+check "check-agy warning cites AGY_BLOCK_CONSUMER_OAUTH=1" 0 "$ck_rc" "AGY_BLOCK_CONSUMER_OAUTH=1" "$ck_err"
+ck_err_true=$( { HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=true "$HOOKS/check-agy.sh" >/dev/null; } 2>&1 ); ck_true_rc=$?
+check "check-agy warning prints actual AGY_BLOCK_CONSUMER_OAUTH=true value" 0 "$ck_true_rc" "AGY_BLOCK_CONSUMER_OAUTH=true" "$ck_err_true"
+
+ck_err2=$( { HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ALLOW_CONSUMER_OAUTH=1 "$HOOKS/check-agy.sh" >/dev/null; } 2>&1 ); ck_rc2=$?
+if [ "$ck_rc2" -eq 0 ] && ! has 'Consumer OAuth' "$ck_err2"; then
+  echo "ok: check-agy silent when AGY_ALLOW_CONSUMER_OAUTH=1 overrides AGY_BLOCK_CONSUMER_OAUTH=1 (exit 0)"; PASS=$((PASS+1))
+else echo "FAIL: check-agy warned despite AGY_ALLOW_CONSUMER_OAUTH=1 (rc=$ck_rc2, err=$ck_err2)"; FAIL=$((FAIL+1)); fi
+
+ck_err3=$( { HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ADC_AUTH=true "$HOOKS/check-agy.sh" >/dev/null; } 2>&1 ); ck_rc3=$?
+if [ "$ck_rc3" -eq 0 ] && ! has 'Consumer OAuth' "$ck_err3"; then
+  echo "ok: check-agy silent on compliant AGY_ADC_AUTH=true under AGY_BLOCK_CONSUMER_OAUTH=1 (exit 0)"; PASS=$((PASS+1))
+else echo "FAIL: check-agy warned under AGY_ADC_AUTH=true (rc=$ck_rc3, err=$ck_err3)"; FAIL=$((FAIL+1)); fi
+
+# 5. tier_cache_key() parity + gateway env isolation
+del_ck_gw0="$(HOME="$THOME" bash -c 'eval "$(sed -n "/^file_stat_sig()/,/^}/p; /^file_content_sig()/,/^}/p; /^tier_cache_key()/,/^}/p" "'"$DELEGATE"'")"; tier_cache_key')"
+del_ck_gw1="$(HOME="$THOME" AGY_LLM_GATEWAY_URL="https://gw.example" bash -c 'eval "$(sed -n "/^file_stat_sig()/,/^}/p; /^file_content_sig()/,/^}/p; /^tier_cache_key()/,/^}/p" "'"$DELEGATE"'")"; tier_cache_key')"
+doc_ck_gw1="$(HOME="$THOME" AGY_LLM_GATEWAY_URL="https://gw.example" bash -c 'eval "$(sed -n "/^file_stat_sig()/,/^}/p; /^file_content_sig()/,/^}/p; /^tier_cache_key()/,/^}/p" "'"$ROOT/scripts/doctor.sh"'")"; tier_cache_key')"
+if [ "$del_ck_gw1" = "$doc_ck_gw1" ] && [ "$del_ck_gw0" != "$del_ck_gw1" ] && ! has 'gw.example' "$del_ck_gw1"; then
+  echo "ok: tier_cache_key() isolates gateway env identically in delegate & doctor without leaking URL"; PASS=$((PASS+1))
+else echo "FAIL: tier_cache_key() gateway isolation failed (gw0='$del_ck_gw0' gw1='$del_ck_gw1' doc='$doc_ck_gw1')"; FAIL=$((FAIL+1)); fi
+
+# 6. agy 1.5.17+ prepaid balance exhaustion -> exit 10 QUOTA_EXHAUSTED
+out=$(STUB_JSON_CAPABLE=1 STUB_MODE=prepaid_balance_json "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy 1.5.17+ prepaid balance JSON + AGY_ERROR -> exit 10 QUOTA_EXHAUSTED" 10 "$rc" '"status":"QUOTA_EXHAUSTED"' "$out"
+out=$(STUB_MODE=prepaid_balance_text "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy 1.5.17+ prepaid balance plain text -> exit 10 QUOTA_EXHAUSTED" 10 "$rc" '"status":"QUOTA_EXHAUSTED"' "$out"
+out=$(STUB_JSON_CAPABLE=1 STUB_MODE=prepaid_custom_ui_msg "$DELEGATE" "hi" 2>&1); rc=$?
+check "agy 1.5.17+ custom uiMessage + RESOURCE_EXHAUSTED -> exit 10 QUOTA_EXHAUSTED" 10 "$rc" '"status":"QUOTA_EXHAUSTED"' "$out"
+
+# 7. agy 1.5.20 unknown -r / --resume / --conversation ID -> exit 2 AGY_FAILED (no tier fallback, no exit 16)
+CNF_CNT="$TMP/cnf-cnt"; rm -f "$CNF_CNT"
+out=$(STUB_JSON_CAPABLE=1 STUB_CALL_COUNT_FILE="$CNF_CNT" STUB_MODE=conv_not_found_json "$DELEGATE" --tier pro -r missing-conv-id "hi" 2>&1); rc=$?
+check "agy 1.5.20 unknown -r ID -> exit 2 AGY_FAILED" 2 "$rc" '"status":"AGY_FAILED"' "$out"
+check "agy 1.5.20 unknown -r ID relays conversation not found error" 2 "$rc" 'conversation "missing-conv-id" not found' "$out"
+check "agy 1.5.20 unknown -r ID makes exactly 1 agy call (zero tier fallback)" 0 0 "1" "$(cat "$CNF_CNT" 2>/dev/null)"
+
+# 8. agy 1.5.20 custom models & gemini-api://... --effort xhigh|max forwarding
+out=$(STUB_MODE=args "$DELEGATE" --model "gemini-api://gemini-4-neon" --effort xhigh "hi" 2>/dev/null); rc=$?
+check "agy 1.5.20 --model gemini-api://gemini-4-neon --effort xhigh forwards raw --effort" 0 "$rc" "--model gemini-api://gemini-4-neon" "$out"
+check "agy 1.5.20 --model gemini-api://gemini-4-neon --effort xhigh passes --effort xhigh" 0 "$rc" "--effort xhigh" "$out"
+out=$(STUB_MODE=args "$DELEGATE" --model "gemini-api://gemini-4-neon" --effort max "hi" 2>/dev/null); rc=$?
+check "agy 1.5.20 --model gemini-api://gemini-4-neon --effort max passes --effort max" 0 "$rc" "--effort max" "$out"
+out=$(STUB_MODE=args "$DELEGATE" --model "my-custom-model" --effort max "hi" 2>/dev/null); rc=$?
+check "agy 1.5.20 --model my-custom-model --effort max passes --effort max" 0 "$rc" "--effort max" "$out"
+
+echo "== v0.32.1 No-python3 Auth Guard, Python Fallback Probe & Synchronous agy-job start Guard =="
+
+# Build hermetic zero-Python PATH containing only POSIX tools + stub `agy`
+REAL_PY3="$(command -v python3)"
+NOPY_BIN="$TMP/nopy-bin"; mkdir -p "$NOPY_BIN"
+for _t in bash sh env cat cut date dirname basename grep head ln mkdir mktemp mv nohup ps rm sed sleep stat tail tr uname wc awk cksum chmod ls timeout gtimeout; do
+  _tp="$(command -v "$_t" 2>/dev/null || true)"
+  case "$_tp" in
+    /*) [ -x "$_tp" ] && ln -sf "$_tp" "$NOPY_BIN/$_t" ;;
+  esac
+done
+ln -sf "$TMP/bin/agy" "$NOPY_BIN/agy"
+
+# Verify hermetic PATH truly has no python3, python, or py
+nopy_chk="$(PATH="$NOPY_BIN" bash -c 'if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || command -v py >/dev/null 2>&1; then echo LEAK; else echo CLEAN; fi')"
+check "hermetic NOPY_BIN PATH has zero python3/python/py interpreters" 0 0 "CLEAN" "$nopy_chk"
+
+# 1. Python 3 probing: `python` (without `python3`), broken `python3` stub + `python`, and `py -3` (skipping python2 stub)
+PY_ONLY_BIN="$TMP/py-only-bin"; mkdir -p "$PY_ONLY_BIN"
+cp -RP "$NOPY_BIN"/* "$PY_ONLY_BIN/"
+ln -sf "$REAL_PY3" "$PY_ONLY_BIN/python"
+# Simulate Windows Store broken python3 stub (exits 9009 / non-zero) — must fall through to `python`
+cat > "$PY_ONLY_BIN/python3" <<'STUB'
+#!/usr/bin/env bash
+exit 127
+STUB
+chmod +x "$PY_ONLY_BIN/python3"
+
+out=$(PATH="$PY_ONLY_BIN" HOME="$AH_CONS" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "python-only PATH (default): allows Consumer OAuth -> exit 0" 0 "$rc" "STUB_OK" "$out"
+
+rm -f "$CONS_CNT"
+out=$(PATH="$PY_ONLY_BIN" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$CONS_CNT" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "python-only PATH (with broken python3 stub): blocks Consumer OAuth under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+if [ -e "$CONS_CNT" ]; then
+  echo "FAIL: python-only PATH invoked agy despite AGY_BLOCK_CONSUMER_OAUTH=1"; FAIL=$((FAIL+1))
+else echo "ok: python-only PATH makes ZERO agy calls on AGY_BLOCK_CONSUMER_OAUTH=1 block"; PASS=$((PASS+1)); fi
+
+out=$(PATH="$PY_ONLY_BIN" HOME="$AH_GCP" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "python-only PATH: allows GCP file token under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 0" 0 "$rc" "STUB_OK" "$out"
+
+PY_LAUNCHER_BIN="$TMP/py-launcher-bin"; mkdir -p "$PY_LAUNCHER_BIN"
+cp -RP "$NOPY_BIN"/* "$PY_LAUNCHER_BIN/"
+# Simulate Python 2 `python` (rejected because sys.version_info[0] < 3) + Windows `py -3` launcher
+cat > "$PY_LAUNCHER_BIN/python" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+chmod +x "$PY_LAUNCHER_BIN/python"
+cat > "$PY_LAUNCHER_BIN/py" <<STUB
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-3" ]; then shift; exec "$REAL_PY3" "\$@"; fi
+exit 1
+STUB
+chmod +x "$PY_LAUNCHER_BIN/py"
+
+r="$(PATH="$PY_LAUNCHER_BIN" detect_route "$AH_CONS")"
+check "py -3 launcher PATH (skipping python2): detects consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+out=$(PATH="$PY_LAUNCHER_BIN" HOME="$AH_CONS" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "py -3 launcher PATH (default): allows Consumer OAuth -> exit 0" 0 "$rc" "STUB_OK" "$out"
+out=$(PATH="$PY_LAUNCHER_BIN" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "py -3 launcher PATH: blocks Consumer OAuth under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+
+# 2. Pure-POSIX zero-Python fallback matrix (`agy_detect_auth_route` + `agy-delegate`)
+r="$(PATH="$NOPY_BIN" detect_route "$AH_EMPTY")"
+check "no-python fallback: fresh empty HOME -> unknown/none" 0 0 "$(printf 'unknown\tnone\tnone')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS")"
+check "no-python fallback: consumer file token -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_LEG")"
+check "no-python fallback: legacy token without token dict -> unknown/none/no_python3" 0 0 "$(printf 'unknown\tnone\tno_python3')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_ETOK")"
+check "no-python fallback: empty token dict {} -> unknown/none/no_python3" 0 0 "$(printf 'unknown\tnone\tno_python3')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_GCP")"
+check "no-python fallback: gcp file token -> gcp/high" 0 0 "$(printf 'gcp\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_WIF")"
+check "no-python fallback: non-empty wif_provider -> wif/high" 0 0 "$(printf 'wif\thigh\toauth_token_file')" "$r"
+AH_EWIF="$TMP/ah-ewif"; mkdir -p "$AH_EWIF/.gemini/antigravity-cli"
+printf '{"token":{"access_token":"redacted-test"},"wif_provider":"","auth_method":"consumer"}\n' \
+  > "$AH_EWIF/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_EWIF")"
+check "no-python fallback: empty wif_provider does NOT mask consumer -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+printf '{"gateway":{"url":"","enabled":true}}\n' > "$TMP/ah-mdm-empty-url.json"
+r="$(PATH="$NOPY_BIN" AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-empty-url.json" detect_route "$AH_CONS")"
+check "no-python fallback: empty gateway.url does NOT mask consumer -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONF")"
+check "no-python fallback: consumer file token + onboarding previousAuthMethod=gcp -> conflict downgrade" 0 0 "$(printf 'unknown_oauth\tlow\toauth_token_file_conflict')" "$r"
+r="$(PATH="$NOPY_BIN" AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-on.json" detect_route "$AH_CONS")"
+check "no-python fallback: MDM gateway (with JSONC comment) overrides consumer -> gateway/high" 0 0 "$(printf 'gateway\thigh\tadmin_settings')" "$r"
+r="$(PATH="$NOPY_BIN" AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-off.json" AGY_LLM_GATEWAY_URL="https://env-gw.example" detect_route "$AH_GW_CFG")"
+check "no-python fallback: MDM gateway.enabled=false disables env & user config -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" AGY_ADC_AUTH=true detect_route "$AH_CONS")"
+check "no-python fallback: AGY_ADC_AUTH=true overrides consumer -> adc/high" 0 0 "$(printf 'adc\thigh\tAGY_ADC_AUTH')" "$r"
+r="$(PATH="$NOPY_BIN" AGY_ADC_AUTH=yes detect_route "$AH_CONS")"
+check "no-python fallback: AGY_ADC_AUTH=yes ignored -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS" '{"modelProvider":"gemini"}')"
+check "no-python fallback: inline --settings modelProvider=gemini -> gemini_api_key/high" 0 0 "$(printf 'gemini_api_key\thigh\t--settings')" "$r"
+printf '// comment\n{"modelProvider": "gemini"}\n' > "$TMP/custom-gemini-comment.json"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS" "$TMP/custom-gemini-comment.json")"
+check "no-python fallback: JSONC file --settings modelProvider=gemini -> gemini_api_key/high" 0 0 "$(printf 'gemini_api_key\thigh\t--settings')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_GKEY")"
+check "no-python fallback: settings.json modelProvider=gemini -> gemini_api_key/high" 0 0 "$(printf 'gemini_api_key\thigh\tsettings.json')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_GKEY" '{"modelProvider":"other"}')"
+check "no-python fallback: --settings modelProvider=other overrides settings.json -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS" '\\server\share\settings.json')"
+check "no-python fallback: UNC --settings path skipped -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+# Depth-aware JSON nesting & malformed JSON parity in pure-POSIX awk fallback
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS" '{"nested":{"modelProvider":"gemini"}}')"
+check "no-python fallback: nested modelProvider=gemini does NOT bypass consumer -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS" '{"modelProvider":"other","nested":{"modelProvider":"gemini"}}')"
+check "no-python fallback: top-level modelProvider=other beats nested gemini -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_CONS" '{"modelProvider":"gemini"')"
+check "no-python fallback: malformed unclosed --settings JSON ignored -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+printf '{"gateway":{"headers":{"x":"1"},"url":"https://gw.example","enabled":false}}\n' > "$TMP/ah-mdm-nested-off.json"
+r="$(PATH="$NOPY_BIN" AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-nested-off.json" detect_route "$AH_CONS")"
+check "no-python fallback: nested object inside gateway does NOT hide enabled=false -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+printf '{"gateway":{"url":"https://gw.example","headers":{"enabled":false}}}\n' > "$TMP/ah-mdm-nested-on.json"
+r="$(PATH="$NOPY_BIN" AGY_ADMIN_SETTINGS_PATH="$TMP/ah-mdm-nested-on.json" detect_route "$AH_CONS")"
+check "no-python fallback: nested headers.enabled=false does NOT disable gateway -> gateway/high" 0 0 "$(printf 'gateway\thigh\tadmin_settings')" "$r"
+AH_SPOOF="$TMP/ah-spoof"; mkdir -p "$AH_SPOOF/.gemini/antigravity-cli"
+printf '{"token":{"access_token":"secret \\"auth_method\\":\\"gcp\\""},"auth_method":"consumer"}\n' \
+  > "$AH_SPOOF/.gemini/antigravity-cli/antigravity-oauth-token"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_SPOOF")"
+check "no-python fallback: escaped string inside token does NOT spoof gcp -> consumer/high" 0 0 "$(printf 'consumer\thigh\toauth_token_file')" "$r"
+
+# Differential parity suite: compare _agy_posix_inspect_str against Python json.loads across valid & malformed JSON
+awk_diff_out="$(ROOT="$ROOT" python3 - <<'PY'
+import json, os, re, subprocess
+
+def py_expected(raw):
+    clean = re.sub(r"(?m)^[ \t]*//.*$", "", raw)
+    try:
+        d = json.loads(clean)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    gw = d.get("gateway") if isinstance(d.get("gateway"), dict) else {}
+    gw_url = 1 if (isinstance(gw.get("url"), str) and gw.get("url").strip()) else 0
+    gw_dis = 1 if gw.get("enabled") is False else 0
+    mp_raw = d.get("modelProvider")
+    mp = ("gemini" if mp_raw.strip().lower() == "gemini" else "other") if (isinstance(mp_raw, str) and mp_raw.strip()) else "none"
+    pa_raw = d.get("previousAuthMethod")
+    if isinstance(pa_raw, str) and pa_raw.strip():
+        v = pa_raw.strip().lower()
+        pa = v if v in ("gcp", "wif", "consumer") else "other"
+    else:
+        pa = "none"
+    tok = d.get("token")
+    has_tok = 1 if (isinstance(tok, dict) and len(tok) > 0) else 0
+    wif_raw = d.get("wif_provider")
+    has_wif = 1 if (isinstance(wif_raw, str) and wif_raw.strip()) else 0
+    am_raw = d.get("auth_method")
+    if isinstance(am_raw, str) and am_raw.strip():
+        v = am_raw.strip().lower()
+        am = v if v in ("gcp", "wif", "consumer") else "other"
+    else:
+        am = "none"
+    ent = 1 if d.get("enterpriseOnboardingComplete") is True else 0
+    cons = 1 if d.get("consumerOnboardingComplete") is True else 0
+    leg = 1 if d.get("onboardingComplete") is True else 0
+    return f"{gw_url}\t{gw_dis}\t{mp}\t{pa}\t{has_tok}\t{has_wif}\t{am}\t{ent}{cons}{leg}"
+
+cases = [
+    "", "   \n  ", "// only comment\n", "{}", "[]", '"str"', "true", "123",
+    '{"modelProvider":"gemini",}',
+    "{'modelProvider':'gemini'}",
+    '{modelProvider:"gemini"}',
+    '{"modelProvider":"gemini"',
+    '{"modelProvider":"gemini"}}',
+    '{"modelProvider":"gemini"} trailing',
+    '{"modelProvider":"gemini"} {"a":1}',
+    '{"modelProvider":"gemini","a":[1,2,]}',
+    '{"modelProvider":"gemini","a":tru}',
+    '{"modelProvider":"gemini","a":01}',
+    '{"modelProvider":"gemini","a":"\\q"}',
+    '{"modelProvider":"gemini","a":"\\u123g"}',
+    '{"modelProvider":"gemini","a":"unterm}',
+    '{"modelProvider":"gemini","a":"raw\nnewline"}',
+    '{"modelProvider":"GeMiNi","n":-12.34e+5,"arr":[true,false,null,[],{}]}',
+    '{"nested":{"modelProvider":"gemini"},"arr":[{"gateway":{"url":"https://x"}}]}',
+    '{"gateway":{"headers":{"a":[1,{"enabled":false}]},"url":"https://gw","enabled":false}}',
+    '{"gateway":{"url":"https://gw","headers":{"enabled":false}}}',
+    '{"gateway":{"url":"https://gw"},"gateway":null}',
+    '{"token":{"a":"x \\"auth_method\\":\\"gcp\\" \\\\"},"auth_method":"consumer","wif_provider":"   "}',
+    '{"token":{},"auth_method":"consumer"}',
+    '{"enterpriseOnboardingComplete":true,"enterpriseOnboardingComplete":false,"consumerOnboardingComplete":true}',
+    '// lead comment\n{\n  // inner comment\n  "previousAuthMethod": "WIF",\n  "onboardingComplete": true\n}\n',
+    '{"gateway":{"url":"https://gw/\\u0078","enabled":true}}',
+    '{"modelProvider":"\\u0067emini"}',
+]
+auth_sh = os.path.join(os.environ["ROOT"], "scripts", "lib", "auth-check.sh")
+for raw in cases:
+    want = py_expected(raw)
+    got = subprocess.check_output(
+        ["bash", "-c", '. "$1"; _agy_posix_inspect_str "$2"', "_", auth_sh, raw],
+        text=True,
+    ).rstrip("\n")
+    assert got == want, f"divergence on {raw!r}: want={want!r} got={got!r}"
+print(f"DIFF_PARITY_OK:{len(cases)}")
+PY
+)"
+check "no-python fallback: 33-case differential parity against Python json.loads (valid + malformed)" 0 "$?" "DIFF_PARITY_OK:33" "$awk_diff_out"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_ONB_CONS")"
+check "no-python fallback: OS-keyring consumer-only onboarding.json -> consumer/high" 0 0 "$(printf 'consumer\thigh\tonboarding.json')" "$r"
+r="$(PATH="$NOPY_BIN" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true detect_route "$AH_ONB_CONS")"
+check "no-python fallback: file-only env + absent token -> unknown/none/file_storage_no_token" 0 0 "$(printf 'unknown\tnone\tfile_storage_no_token')" "$r"
+AH_ONB_ENT="$TMP/ah-onb-ent"; mkdir -p "$AH_ONB_ENT/.gemini/antigravity-cli/cache"
+printf '{"enterpriseOnboardingComplete":true,"consumerOnboardingComplete":false,"previousAuthMethod":""}\n' > "$AH_ONB_ENT/.gemini/antigravity-cli/cache/onboarding.json"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_ONB_ENT")"
+check "no-python fallback: enterprise-only onboarding.json -> gcp/high" 0 0 "$(printf 'gcp\thigh\tonboarding.json')" "$r"
+AH_ONB_LOG="$TMP/ah-onb-log"; mkdir -p "$AH_ONB_LOG/.gemini/antigravity-cli/cache"
+printf '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true,"previousAuthMethod":""}\n' > "$AH_ONB_LOG/.gemini/antigravity-cli/cache/onboarding.json"
+printf '2026-11-30 INFO applyAuthResult: authMethod=gcp\n2026-11-30 INFO applyAuthResult: authMethod=consumer\n' > "$AH_ONB_LOG/.gemini/antigravity-cli/cli.log"
+r="$(PATH="$NOPY_BIN" detect_route "$AH_ONB_LOG")"
+check "no-python fallback: mixed onboarding + cli.log latest consumer -> consumer/high" 0 0 "$(printf 'consumer\thigh\tcli.log')" "$r"
+
+# Full agy-delegate end-to-end under zero-Python PATH
+out=$(PATH="$NOPY_BIN" HOME="$AH_CONS" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "no-python PATH (default): agy-delegate allows Consumer OAuth -> exit 0" 0 "$rc" "STUB_OK" "$out"
+
+rm -f "$CONS_CNT"
+out=$(PATH="$NOPY_BIN" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$CONS_CNT" STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "no-python PATH: agy-delegate blocks Consumer OAuth under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11 + CONSUMER_OAUTH_BLOCKED" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+if [ -e "$CONS_CNT" ]; then
+  echo "FAIL: no-python agy-delegate invoked agy despite AGY_BLOCK_CONSUMER_OAUTH=1"; FAIL=$((FAIL+1))
+else echo "ok: no-python agy-delegate makes ZERO agy calls when AGY_BLOCK_CONSUMER_OAUTH=1 blocks"; PASS=$((PASS+1)); fi
+
+out=$(PATH="$NOPY_BIN" HOME="$AH_GCP" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "no-python PATH: agy-delegate allows GCP file token under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 0" 0 "$rc" "STUB_OK" "$out"
+out=$(PATH="$NOPY_BIN" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ADC_AUTH=true STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "no-python PATH: agy-delegate allows AGY_ADC_AUTH=true under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 0" 0 "$rc" "STUB_OK" "$out"
+out=$(PATH="$NOPY_BIN" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_SETTINGS_CAPABLE=1 STUB_MODE=text "$DELEGATE" --settings '{"modelProvider":"gemini"}' "hi" 2>&1); rc=$?
+check "no-python PATH: agy-delegate allows --settings modelProvider=gemini under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 0" 0 "$rc" "STUB_OK" "$out"
+out=$(PATH="$NOPY_BIN" HOME="$AH_GKEY" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$DELEGATE" "hi" 2>&1); rc=$?
+check "no-python PATH: agy-delegate allows settings.json modelProvider=gemini under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 0" 0 "$rc" "STUB_OK" "$out"
+
+# 3. Synchronous pre-flight Consumer OAuth guard in scripts/agy-job.sh start (default-allow + opt-in AGY_BLOCK_CONSUMER_OAUTH=1)
+JOB_OAUTH_REG="$TMP/job-oauth-reg"; mkdir -p "$JOB_OAUTH_REG"
+JOB_CONS_CNT="$TMP/job-cons-cnt"; rm -f "$JOB_CONS_CNT"
+out=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_CALL_COUNT_FILE="$JOB_CONS_CNT" STUB_MODE=text "$JOB" start --tier flash "demo task" 2>&1); rc=$?
+check "agy-job start blocks Consumer OAuth synchronously under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11 + CONSUMER_OAUTH_BLOCKED" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+check "agy-job start block message includes remediation" 11 "$rc" "gemini-api-cli" "$out"
+job_dir_cnt="$(find "$JOB_OAUTH_REG" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d '[:space:]')"
+check "agy-job start creates ZERO job directories when blocked" 0 0 "0" "$job_dir_cnt"
+# Secondary invariant paired with the synchronous zero-job-dir check above: confirm agy was not invoked
+if [ -e "$JOB_CONS_CNT" ]; then
+  echo "FAIL: agy-job start invoked agy despite AGY_BLOCK_CONSUMER_OAUTH=1 (calls=$(cat "$JOB_CONS_CNT"))"; FAIL=$((FAIL+1))
+else echo "ok: agy-job start makes ZERO agy calls when blocked"; PASS=$((PASS+1)); fi
+
+# Positional prompt or option-value tricks must NOT bypass agy-job start opt-in guard
+out=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$JOB" start "mention --print-command in prompt" 2>&1); rc=$?
+check "agy-job start: '--print-command' inside positional prompt does NOT bypass opt-in guard -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$JOB" start -- --settings '{"modelProvider":"gemini"}' 2>&1); rc=$?
+check "agy-job start: '--settings' after '--' does NOT bypass opt-in guard -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$JOB" start --tier --print-command "hi" 2>&1); rc=$?
+check "agy-job start: '--print-command' as value of --tier does NOT bypass opt-in guard -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$JOB" start -m --print-command "hi" 2>&1); rc=$?
+check "agy-job start: '--print-command' as value of -m does NOT bypass opt-in guard -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+job_dir_cnt="$(find "$JOB_OAUTH_REG" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d '[:space:]')"
+check "agy-job start: still ZERO job dirs after bypass attempts" 0 0 "0" "$job_dir_cnt"
+
+# Zero-Python PATH + agy-job start still blocks synchronously with 0 job dirs when AGY_BLOCK_CONSUMER_OAUTH=1
+out=$(PATH="$NOPY_BIN" ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_MODE=text "$JOB" start --tier flash "no-py task" 2>&1); rc=$?
+check "agy-job start under zero-Python PATH blocks Consumer OAuth synchronously under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+job_dir_cnt="$(find "$JOB_OAUTH_REG" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d '[:space:]')"
+check "agy-job start under zero-Python PATH creates ZERO job dirs" 0 0 "0" "$job_dir_cnt"
+
+# Allowed paths for agy-job start under Consumer OAuth: AGY_ALLOW_CONSUMER_OAUTH=1, AGY_ADC_AUTH=true, --settings modelProvider=gemini, --print-command
+wait_job_rc() { # $1 = job dir
+  local _i=0
+  while [ "$_i" -lt 40 ]; do
+    [ -f "$1/rc" ] && return 0
+    sleep 0.1
+    _i=$(( _i + 1 ))
+  done
+  return 1
+}
+check_job_id() { # $1 = label, $2 = rc, $3 = jid, $4 = reg dir
+  if [ "$2" -eq 0 ] && [[ "$3" =~ ^[0-9]{8}-[0-9]{6}-[0-9]+-[0-9]+$ ]] && [ -d "$4/$3" ]; then
+    echo "ok: $1"; PASS=$((PASS+1))
+  else
+    echo "FAIL: $1 (rc=$2, jid='$3', dir_exists=$([ -d "$4/$3" ] && echo 1 || echo 0))"; FAIL=$((FAIL+1))
+  fi
+}
+check_job_done() { # $1 = label, $2 = job dir, $3 = expected stdout substring
+  wait_job_rc "$2"
+  local _jrc="" _jout=""
+  _jrc="$(cat "$2/rc" 2>/dev/null || true)"; _jrc="${_jrc:-99}"
+  _jout="$(cat "$2/out" 2>/dev/null || true)"
+  check "$1" 0 "$_jrc" "$3" "$_jout"
+}
+
+# Lockstep parity: every option handled by scripts/agy-delegate.sh must be handled in BOTH
+# scripts/agy-job.sh start's pre-flight scanner AND hooks/validate-delegate-bash.sh DELEGATE_*_OPTS
+opt_parity="$(ROOT="$ROOT" python3 - <<'PY'
+import ast, os, re
+
+def parse_case_arms(path, start_pat, end_pat):
+    src = open(path, encoding="utf-8").read()
+    m = re.search(start_pat + r"(.*?)" + end_pat, src, re.S)
+    assert m, f"section not found in {path}"
+    arms = []
+    cur_toks = None
+    cur_body = []
+    for line in m.group(1).splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if cur_toks is None:
+            am = re.match(r'^([A-Za-z0-9_.*=|-]+)\)\s*(.*)$', s)
+            if am:
+                cur_toks = [t for t in am.group(1).split("|") if t and t not in ("*", "-*")]
+                rest = am.group(2)
+                cur_body = [rest]
+                if ";;" in rest:
+                    arms.append((cur_toks, " ".join(cur_body)))
+                    cur_toks, cur_body = None, []
+        else:
+            cur_body.append(s)
+            if ";;" in s:
+                arms.append((cur_toks, " ".join(cur_body)))
+                cur_toks, cur_body = None, []
+    return arms
+
+del_arms = parse_case_arms(
+    os.path.join(os.environ["ROOT"], "scripts", "agy-delegate.sh"),
+    r'while \[ \$# -gt 0 \]; do\s+case "\$1" in',
+    r'\n\s*esac\s*\ndone',
+)
+job_arms = parse_case_arms(
+    os.path.join(os.environ["ROOT"], "scripts", "agy-job.sh"),
+    r'case "\$_arg" in',
+    r'\n\s*esac\s*\n\s*done',
+)
+
+del_val, del_other = set(), set()
+for toks, body in del_arms:
+    if "shift 2" in body:
+        del_val.update(toks)
+    else:
+        del_other.update(toks)
+
+job_val, job_other = set(), set()
+for toks, body in job_arms:
+    if "_prev_opt=" in body:
+        job_val.update(toks)
+    else:
+        job_other.update(toks)
+
+assert del_val and del_other, "failed to parse agy-delegate options"
+missing_val = sorted(del_val - job_val)
+missing_other = sorted(del_other - (job_val | job_other))
+assert not missing_val, f"value-taking options in agy-delegate missing from agy-job: {missing_val}"
+assert not missing_other, f"options in agy-delegate missing from agy-job: {missing_other}"
+
+# Also pin hooks/validate-delegate-bash.sh DELEGATE_VAL_OPTS / DELEGATE_BOOL_OPTS / DIR_OPTS / scan_opts
+gate_src = open(os.path.join(os.environ["ROOT"], "hooks", "validate-delegate-bash.sh"), encoding="utf-8").read()
+def extract_py_set(name):
+    m = re.search(rf'^{name}\s*=\s*(\{{.*?\}})', gate_src, re.M | re.S)
+    assert m, f"{name} not found in validate-delegate-bash.sh"
+    return set(ast.literal_eval(m.group(1)))
+
+gate_val = extract_py_set("DELEGATE_VAL_OPTS") | extract_py_set("DIR_OPTS")
+if 'tok == "--settings"' in gate_src:
+    gate_val.add("--settings")
+gate_bool = extract_py_set("DELEGATE_BOOL_OPTS")
+if 'tok == "--"' in gate_src:
+    gate_bool.add("--")
+gate_eq = {f"{opt}*" for opt in re.findall(r'"(--[a-z0-9-]+=)"', gate_src)}
+
+del_eq = {t for t in del_other if t.endswith("=*")}
+del_bool = del_other - del_eq
+missing_gate_val = sorted(del_val - gate_val)
+missing_gate_bool = sorted(del_bool - gate_bool)
+missing_gate_eq = sorted(del_eq - gate_eq)
+assert not missing_gate_val, f"value-taking options in agy-delegate missing from validate-delegate-bash.sh: {missing_gate_val}"
+assert not missing_gate_bool, f"bool options in agy-delegate missing from validate-delegate-bash.sh: {missing_gate_bool}"
+assert not missing_gate_eq, f"flag=* options in agy-delegate missing from validate-delegate-bash.sh: {missing_gate_eq}"
+print("PARITY_OK")
+PY
+)"
+check "agy-job start and validate-delegate-bash.sh option tables stay in lockstep with agy-delegate.sh" 0 "$?" "PARITY_OK" "$opt_parity"
+
+# CLAUDE_PLUGIN_OPTION_USAGE_LOG captures CONSUMER_OAUTH_BLOCKED from agy-delegate, agy-job start, and agy-handoff under AGY_BLOCK_CONSUMER_OAUTH=1
+DEL_ULOG="$TMP/del-opt-usage.log"; rm -f "$DEL_ULOG"
+HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 CLAUDE_PLUGIN_OPTION_USAGE_LOG="$DEL_ULOG" "$DELEGATE" "blocked" >/dev/null 2>&1; rc=$?
+check "agy-delegate writes CONSUMER_OAUTH_BLOCKED to CLAUDE_PLUGIN_OPTION_USAGE_LOG via shared helper" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$(cat "$DEL_ULOG" 2>/dev/null)"
+JOB_ULOG="$TMP/job-opt-usage.log"; rm -f "$JOB_ULOG"
+ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 CLAUDE_PLUGIN_OPTION_USAGE_LOG="$JOB_ULOG" "$JOB" start "blocked" >/dev/null 2>&1; rc=$?
+check "agy-job start writes CONSUMER_OAUTH_BLOCKED to CLAUDE_PLUGIN_OPTION_USAGE_LOG" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$(cat "$JOB_ULOG" 2>/dev/null)"
+HO_ULOG="$TMP/ho-opt-usage.log"; rm -f "$HO_ULOG"
+HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 CLAUDE_PLUGIN_OPTION_USAGE_LOG="$HO_ULOG" "$HANDOFF" --dir "$HREPO" --verify "$TMP/vfy.sh" "do x" >/dev/null 2>&1; rc=$?
+check "agy-handoff writes CONSUMER_OAUTH_BLOCKED to CLAUDE_PLUGIN_OPTION_USAGE_LOG" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$(cat "$HO_ULOG" 2>/dev/null)"
+
+# Shared helper deduplication check: agy-delegate.sh calls agy_guard_consumer_oauth directly
+if grep -q 'agy_guard_consumer_oauth "agy-delegate"' "$DELEGATE"; then
+  echo "ok: agy-delegate.sh delegates pre-flight guard to shared agy_guard_consumer_oauth()"; PASS=$((PASS+1))
+else echo "FAIL: agy-delegate.sh does not call shared agy_guard_consumer_oauth()"; FAIL=$((FAIL+1)); fi
+
+# agy-job rc_label 11 reflects opt-in policy rather than default ToS ban
+job_rc11_lbl="$(bash -c 'eval "$(sed -n "/^rc_label()/,/^}/p" "'"$JOB"'")"; rc_label 11')"
+check "agy-job rc_label 11 cites AGY_BLOCK_CONSUMER_OAUTH=1 policy" 0 0 "AGY_BLOCK_CONSUMER_OAUTH=1" "$job_rc11_lbl"
+if has 'blocked under ToS' "$job_rc11_lbl"; then
+  echo "FAIL: agy-job rc_label 11 still says Consumer OAuth is blocked under ToS: $job_rc11_lbl"; FAIL=$((FAIL+1))
+else echo "ok: agy-job rc_label 11 no longer claims Consumer OAuth is banned by default"; PASS=$((PASS+1)); fi
+
+# Default (AGY_BLOCK_CONSUMER_OAUTH unset): agy-job start allows Consumer OAuth cleanly with zero stderr warning
+job_def_err="$TMP/job-def-err"; rm -f "$job_def_err"
+jid0=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" STUB_MODE=text "$JOB" start --tier flash "default allow consumer" 2>"$job_def_err"); rc=$?
+check_job_id "agy-job start allows Consumer OAuth by default (valid job ID + dir)" "$rc" "$jid0" "$JOB_OAUTH_REG"
+check_job_done "agy-job start (default Consumer OAuth) completes with exact rc=0 and STUB_OK" "$JOB_OAUTH_REG/$jid0" "STUB_OK"
+if [ -s "$job_def_err" ]; then
+  echo "FAIL: agy-job start emitted unexpected stderr on Consumer OAuth by default: $(cat "$job_def_err")"; FAIL=$((FAIL+1))
+else echo "ok: agy-job start is quiet on stderr for Consumer OAuth by default"; PASS=$((PASS+1)); fi
+
+jid1=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ALLOW_CONSUMER_OAUTH=1 STUB_MODE=text "$JOB" start --tier flash "allow override" 2>/dev/null); rc=$?
+check_job_id "agy-job start succeeds under AGY_BLOCK_CONSUMER_OAUTH=1 + AGY_ALLOW_CONSUMER_OAUTH=1 (valid job ID + dir)" "$rc" "$jid1" "$JOB_OAUTH_REG"
+check_job_done "agy-job start (AGY_ALLOW_CONSUMER_OAUTH=1) completes with exact rc=0 and STUB_OK" "$JOB_OAUTH_REG/$jid1" "STUB_OK"
+
+jid2=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 AGY_ADC_AUTH=true STUB_MODE=text "$JOB" start --tier flash "allow adc" 2>/dev/null); rc=$?
+check_job_id "agy-job start succeeds under AGY_BLOCK_CONSUMER_OAUTH=1 + AGY_ADC_AUTH=true (valid job ID + dir)" "$rc" "$jid2" "$JOB_OAUTH_REG"
+check_job_done "agy-job start (AGY_ADC_AUTH=true) completes with exact rc=0 and STUB_OK" "$JOB_OAUTH_REG/$jid2" "STUB_OK"
+
+jid3=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_SETTINGS_CAPABLE=1 STUB_MODE=text "$JOB" start --settings '{"modelProvider":"gemini"}' "allow settings space" 2>/dev/null); rc=$?
+check_job_id "agy-job start succeeds with --settings <json> modelProvider=gemini under AGY_BLOCK_CONSUMER_OAUTH=1" "$rc" "$jid3" "$JOB_OAUTH_REG"
+check_job_done "agy-job start (--settings space) completes with exact rc=0 and STUB_OK" "$JOB_OAUTH_REG/$jid3" "STUB_OK"
+
+jid4=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_SETTINGS_CAPABLE=1 STUB_MODE=text "$JOB" start --settings='{"modelProvider":"gemini"}' "allow settings eq" 2>/dev/null); rc=$?
+check_job_id "agy-job start succeeds with --settings=<json> modelProvider=gemini under AGY_BLOCK_CONSUMER_OAUTH=1" "$rc" "$jid4" "$JOB_OAUTH_REG"
+check_job_done "agy-job start (--settings=) completes with exact rc=0 and STUB_OK" "$JOB_OAUTH_REG/$jid4" "STUB_OK"
+
+jid5=$(ANTIGRAVITY_JOBS="$JOB_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$JOB" start --print-command "dry run" 2>/dev/null); rc=$?
+check_job_id "agy-job start --print-command skips AGY_BLOCK_CONSUMER_OAUTH=1 guard (valid job ID + dir)" "$rc" "$jid5" "$JOB_OAUTH_REG"
+check_job_done "agy-job start --print-command completes with exact rc=0 and prints agy command" "$JOB_OAUTH_REG/$jid5" "agy --model"
+
+echo ""
+echo "== v0.32.3 Git Bash MSYS2 /model path-conversion guard (#131) & symlinked bin/ shims (#133) =="
+
+# ---- Issue #131: MSYS_NO_PATHCONV=1 & MSYS2_ARG_CONV_EXCL='*' on -p /model and -p /permissions ----
+MSYS_DIR="$TMP/msys-131"
+mkdir -p "$MSYS_DIR/bin" "$MSYS_DIR/repo"
+MSYS_LOG="$MSYS_DIR/agy.log"
+cat > "$MSYS_DIR/bin/agy" <<STUB131
+#!/usr/bin/env bash
+printf 'CALL|%s|%s|%s\n' "\${MSYS_NO_PATHCONV:-}" "\${MSYS2_ARG_CONV_EXCL:-}" "\$*" >> "$MSYS_LOG"
+case "\${1:-}" in
+  --version) echo "1.5.21"; exit 0 ;;
+  models)
+    for m in \${STUB_MODELS:-gemini-4-hydrogen-high gemini-4-hydrogen-low gemini-4-neon-high}; do
+      printf '%s\n' "\$m"
+    done
+    exit 0 ;;
+  --help)
+    echo "  --print-timeout  timeout"
+    exit 0 ;;
+esac
+for _a in "\$@"; do
+  if [ "\$_a" = "/model" ]; then
+    if [ "\${MSYS_NO_PATHCONV:-}" = "1" ] && [ "\${MSYS2_ARG_CONV_EXCL:-}" = "*" ]; then
+      printf '%s\t%s\n' "$(slug_of "$DEF_FLASH")" "$DEF_FLASH"
+    else
+      echo "It looks like you tried to pass /model from Git Bash (C:/Program Files/Git/model)"
+    fi
+    exit 0
+  fi
+  if [ "\$_a" = "/permissions" ]; then
+    if [ "\${MSYS_NO_PATHCONV:-}" = "1" ] && [ "\${MSYS2_ARG_CONV_EXCL:-}" = "*" ]; then
+      printf 'shared\tallow\tcommand(time)\n'
+    else
+      echo "C:/Program Files/Git/permissions"
+    fi
+    exit 0
+  fi
+done
+echo "MSYS_DELEGATE_OK"
+exit 0
+STUB131
+chmod +x "$MSYS_DIR/bin/agy"
+
+# 1. doctor.sh sets MSYS_NO_PATHCONV=1 + MSYS2_ARG_CONV_EXCL='*' on -p /model and -p /permissions,
+#    and does NOT leak them into --version or models probes.
+: > "$MSYS_LOG"
+doc131_out="$(
+  unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+  PATH="$MSYS_DIR/bin:$PATH" "$ROOT/scripts/doctor.sh" 2>&1
+)"; doc131_rc=$?
+doc131_log="$(cat "$MSYS_LOG")"
+check "doctor.sh passes --model takes effect when stub requires MSYS2 env vars on -p /model (#131)" 0 "$doc131_rc" "--model takes effect" "$doc131_out"
+check "doctor.sh -p /model call receives MSYS_NO_PATHCONV=1, MSYS2_ARG_CONV_EXCL=*, and literal /model (#131)" 0 0 "CALL|1|*|--model $DEF_FLASH -p /model" "$doc131_log"
+check "doctor.sh -p /permissions call receives MSYS_NO_PATHCONV=1, MSYS2_ARG_CONV_EXCL=*, and literal /permissions (#131)" 0 0 "CALL|1|*|-p /permissions" "$doc131_log"
+check "doctor.sh surfaces bad rule returned by -p /permissions under MSYS2 guard (#131)" 0 "$doc131_rc" "permissions.allow:" "$doc131_out"
+check "doctor.sh --version probe does NOT inherit forced MSYS2 env vars (#131)" 0 0 "CALL|||--version" "$doc131_log"
+check "doctor.sh models probe does NOT inherit forced MSYS2 env vars (#131)" 0 0 "CALL|||models" "$doc131_log"
+
+# 2. agy-handoff.sh sets MSYS_NO_PATHCONV=1 + MSYS2_ARG_CONV_EXCL='*' on its --new-project -p /model probe,
+#    and does NOT leak them into the subsequent agy-delegate call.
+HO131_DEL_LOG="$MSYS_DIR/handoff-del.log"
+cat > "$MSYS_DIR/fake-delegate" <<FDEL131
+#!/usr/bin/env bash
+printf 'DEL|%s|%s\n' "\${MSYS_NO_PATHCONV:-}" "\${MSYS2_ARG_CONV_EXCL:-}" >> "$HO131_DEL_LOG"
+echo "FAKE_DELEGATE_OK"
+exit 0
+FDEL131
+chmod +x "$MSYS_DIR/fake-delegate"
+: > "$MSYS_LOG"; : > "$HO131_DEL_LOG"
+ho131_out="$(
+  unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+  PATH="$MSYS_DIR/bin:$PATH" AGY_DELEGATE_BIN="$MSYS_DIR/fake-delegate" \
+    "$ROOT/scripts/agy-handoff.sh" --no-verify --dir "$MSYS_DIR/repo" "implement feature" 2>&1
+)"; ho131_rc=$?
+ho131_log="$(cat "$MSYS_LOG")"
+ho131_del="$(cat "$HO131_DEL_LOG")"
+check "agy-handoff.sh --new-project -p /model probe succeeds with MSYS2 guard (#131)" 0 "$ho131_rc" "UNVERIFIED" "$ho131_out"
+check "agy-handoff.sh passes MSYS_NO_PATHCONV=1, MSYS2_ARG_CONV_EXCL=*, and literal /model to agy (#131)" 0 0 "CALL|1|*|--new-project --output-format json -p /model" "$ho131_log"
+check "agy-handoff.sh does NOT leak MSYS2 env vars to agy-delegate (#131)" 0 0 "DEL||" "$ho131_del"
+
+# 3. agy-delegate.sh normal invocation does NOT force MSYS_NO_PATHCONV=1 or MSYS2_ARG_CONV_EXCL when unset
+: > "$MSYS_LOG"
+del131_out="$(
+  unset MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+  PATH="$MSYS_DIR/bin:$PATH" "$DELEGATE" --dir "$MSYS_DIR/repo" "hello world" 2>&1
+)"; del131_rc=$?
+del131_log="$(cat "$MSYS_LOG")"
+check "agy-delegate.sh runs normally without forcing MSYS2 env vars (#131)" 0 "$del131_rc" "MSYS_DELEGATE_OK" "$del131_out"
+check "agy-delegate.sh leaves MSYS_NO_PATHCONV and MSYS2_ARG_CONV_EXCL unset on agy call (#131)" 0 0 "CALL|||--model " "$del131_log"
+
+# ---- Issue #133: bin/* shims, scripts/*.sh, scripts/measure-session.py, hooks/*.sh through symlinks ----
+SYM_BASE="$TMP/sym-133"
+SYM_ABS="$SYM_BASE/abs-bin"
+SYM_REL="$SYM_BASE/rel-bin"
+SYM_HOP1="$SYM_BASE/hop1"
+SYM_HOP2="$SYM_BASE/hop2"
+SYM_SPACE="$SYM_BASE/dir with spaces/sym bin"
+SYM_PDIR="$SYM_BASE/parent-link"
+SYM_DIRECT="$SYM_BASE/direct-scripts"
+mkdir -p "$SYM_ABS" "$SYM_REL" "$SYM_HOP1" "$SYM_HOP2" "$SYM_SPACE" "$SYM_DIRECT"
+
+# 1. Absolute symlinks for ALL 10 bin/* shims
+for _b in agy-cost-compare agy-delegate agy-doctor agy-handoff agy-job agy-media agy-migrate agy-trace cloud-debug measure-session; do
+  ln -s "$ROOT/bin/$_b" "$SYM_ABS/$_b"
+done
+
+for _b in agy-delegate agy-handoff agy-job agy-media agy-trace cloud-debug; do
+  _so="$("$SYM_ABS/$_b" --help 2>&1)"; _src=$?
+  check "bin/$_b via absolute symlink runs --help (rc=0, not 126/127) (#133)" 0 "$_src" "Usage:" "$_so"
+done
+_so="$("$SYM_ABS/agy-doctor" 2>&1)"; _src=$?
+check "bin/agy-doctor via absolute symlink reaches scripts/doctor.sh and finds plugin.json (#133)" 0 "$_src" "plugin: v0.32.3" "$_so"
+_so="$("$SYM_ABS/agy-migrate" --help 2>&1)"; _src=$?
+check "bin/agy-migrate via absolute symlink runs --help (#133)" 0 "$_src" "agy-migrate" "$_so"
+_so="$("$SYM_ABS/agy-cost-compare" 2>&1)"; _src=$?
+check "bin/agy-cost-compare via absolute symlink reaches scripts/agy-cost-compare.sh (usage exit 1, not 126) (#133)" 1 "$_src" "usage: agy-cost-compare.sh" "$_so"
+_so="$("$SYM_ABS/measure-session" 2>&1)"; _src=$?
+check "bin/measure-session via absolute symlink reaches scripts/measure-session.py (usage exit 1, not 126) (#133)" 1 "$_src" "measure-session.py" "$_so"
+
+# bin/agy-migrate preserves exit 16 when python3 is missing even through a symlink
+SYM_NOPY="$SYM_BASE/no-py-bin"
+mkdir -p "$SYM_NOPY"
+for _u in bash dirname basename readlink pwd; do
+  _up="$(command -v "$_u" 2>/dev/null || true)"
+  [ -n "$_up" ] && ln -sf "$_up" "$SYM_NOPY/$_u"
+done
+_so="$(PATH="$SYM_NOPY" "$SYM_ABS/agy-migrate" --help 2>&1)"; _src=$?
+check "bin/agy-migrate via symlink preserves exit 16 when python3 is absent (#133)" 16 "$_src" "python3 is required" "$_so"
+
+# 2. Relative symlinks (cross-directory relative target; use realpath so macOS /var -> /private/var matches physical depth)
+REL_TO_BIN="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "$ROOT/bin" "$SYM_REL")"
+ln -s "$REL_TO_BIN/agy-delegate" "$SYM_REL/agy-delegate"
+ln -s "$REL_TO_BIN/agy-doctor" "$SYM_REL/agy-doctor"
+_so="$("$SYM_REL/agy-delegate" --help 2>&1)"; _src=$?
+check "bin/agy-delegate via relative symlink succeeds (#133)" 0 "$_src" "Usage:" "$_so"
+_so="$("$SYM_REL/agy-doctor" 2>&1)"; _src=$?
+check "bin/agy-doctor via relative symlink succeeds (#133)" 0 "$_src" "plugin: v0.32.3" "$_so"
+
+# 3. Multi-hop chained symlinks (3 hops mixing relative & absolute targets) + CDPATH resilience
+ln -s "$ROOT/bin/agy-delegate" "$SYM_HOP1/link1"
+ln -s "../hop1/link1" "$SYM_HOP2/link2"
+ln -s "../hop2/link2" "$SYM_REL/link3"
+_so="$(CDPATH="$TMP" "$SYM_REL/link3" --help 2>&1)"; _src=$?
+check "bin/agy-delegate via 3-hop chained relative+absolute symlink (with CDPATH set) succeeds (#133)" 0 "$_src" "Usage:" "$_so"
+
+# 4. Symlinked parent directory (linkdir -> $ROOT/bin)
+ln -s "$ROOT/bin" "$SYM_PDIR"
+_so="$("$SYM_PDIR/agy-delegate" --help 2>&1)"; _src=$?
+check "bin/agy-delegate via symlinked parent dir succeeds (#133)" 0 "$_src" "Usage:" "$_so"
+_so="$("$SYM_PDIR/agy-doctor" 2>&1)"; _src=$?
+check "bin/agy-doctor via symlinked parent dir finds plugin root (#133)" 0 "$_src" "plugin: v0.32.3" "$_so"
+
+# 5. Directory path containing spaces (both direct symlink and chained relative symlink)
+mkdir -p "$SYM_BASE/mid with spaces"
+ln -s "$ROOT/bin/agy-delegate" "$SYM_BASE/mid with spaces/hop-del"
+ln -s "../../mid with spaces/hop-del" "$SYM_SPACE/agy-delegate"
+ln -s "$ROOT/bin/agy-doctor" "$SYM_SPACE/agy-doctor"
+ln -s "$ROOT/bin/agy-handoff" "$SYM_SPACE/agy-handoff"
+ln -s "$ROOT/bin/agy-migrate" "$SYM_SPACE/agy-migrate"
+_so="$("$SYM_SPACE/agy-delegate" --help 2>&1)"; _src=$?
+check "bin/agy-delegate via chained symlink in directory with spaces succeeds (#133)" 0 "$_src" "Usage:" "$_so"
+_so="$("$SYM_SPACE/agy-doctor" 2>&1)"; _src=$?
+check "bin/agy-doctor via symlink in directory with spaces succeeds (#133)" 0 "$_src" "plugin: v0.32.3" "$_so"
+_so="$("$SYM_SPACE/agy-handoff" --help 2>&1)"; _src=$?
+check "bin/agy-handoff via symlink in directory with spaces succeeds (#133)" 0 "$_src" "Usage:" "$_so"
+_so="$("$SYM_SPACE/agy-migrate" --help 2>&1)"; _src=$?
+check "bin/agy-migrate via symlink in directory with spaces succeeds (#133)" 0 "$_src" "agy-migrate" "$_so"
+
+# 6. Direct symlinks to scripts/*.sh, scripts/measure-session.py, and hooks/*.sh
+ln -s "$ROOT/scripts/agy-delegate.sh" "$SYM_DIRECT/agy-delegate.sh"
+ln -s "$ROOT/scripts/doctor.sh" "$SYM_DIRECT/doctor.sh"
+ln -s "$ROOT/scripts/agy-handoff.sh" "$SYM_DIRECT/agy-handoff.sh"
+ln -s "$ROOT/scripts/agy-job.sh" "$SYM_DIRECT/agy-job.sh"
+ln -s "$ROOT/scripts/agy-cost-compare.sh" "$SYM_DIRECT/agy-cost-compare.sh"
+ln -s "$ROOT/scripts/agy-media.sh" "$SYM_DIRECT/agy-media.sh"
+ln -s "$ROOT/scripts/cloud-debug.sh" "$SYM_DIRECT/cloud-debug.sh"
+ln -s "$ROOT/scripts/measure-session.py" "$SYM_DIRECT/measure-session.py"
+ln -s "$ROOT/hooks/check-agy.sh" "$SYM_DIRECT/check-agy.sh"
+ln -s "$ROOT/hooks/inject-policy.sh" "$SYM_DIRECT/inject-policy.sh"
+
+_so="$(STUB_MODE=text "$SYM_DIRECT/agy-delegate.sh" "hello via symlink" 2>/dev/null)"; _src=$?
+check "direct symlink to scripts/agy-delegate.sh sources lib/ and runs (#133)" 0 "$_src" "STUB_OK" "$_so"
+_so="$("$SYM_DIRECT/doctor.sh" 2>&1)"; _src=$?
+check "direct symlink to scripts/doctor.sh sources lib/ and finds plugin.json (#133)" 0 "$_src" "plugin: v0.32.3" "$_so"
+_so="$("$SYM_DIRECT/agy-handoff.sh" --help 2>&1)"; _src=$?
+check "direct symlink to scripts/agy-handoff.sh resolves SELF for usage() (#133)" 0 "$_src" "Usage:" "$_so"
+SYM_HO_REG="$SYM_BASE/ho-bg-reg"; mkdir -p "$SYM_HO_REG" "$SYM_BASE/ho-repo"
+_hjid="$(ANTIGRAVITY_JOBS="$SYM_HO_REG" AGY_DELEGATE_BIN="$MSYS_DIR/fake-delegate" "$SYM_DIRECT/agy-handoff.sh" --background --no-verify --dir "$SYM_BASE/ho-repo" "bg via symlink" 2>/dev/null)"; _hrc=$?
+check_job_id "direct symlink to scripts/agy-handoff.sh --background spawns detached job (#133)" "$_hrc" "$_hjid" "$SYM_HO_REG"
+check_job_done "direct symlink to scripts/agy-handoff.sh --background completes via resolved SELF (#133)" "$SYM_HO_REG/$_hjid" "UNVERIFIED"
+_so="$("$SYM_DIRECT/agy-job.sh" --help 2>&1)"; _src=$?
+check "direct symlink to scripts/agy-job.sh sources lib/ and runs --help (#133)" 0 "$_src" "Usage:" "$_so"
+_so="$("$SYM_DIRECT/agy-cost-compare.sh" 2>&1)"; _src=$?
+check "direct symlink to scripts/agy-cost-compare.sh sources lib/ and prints usage (#133)" 1 "$_src" "usage: agy-cost-compare.sh" "$_so"
+_so="$("$SYM_DIRECT/agy-media.sh" --help 2>&1)"; _src=$?
+check "direct symlink to scripts/agy-media.sh runs --help (#133)" 0 "$_src" "Usage:" "$_so"
+_so="$("$SYM_DIRECT/cloud-debug.sh" --help 2>&1)"; _src=$?
+check "direct symlink to scripts/cloud-debug.sh runs --help (#133)" 0 "$_src" "Usage:" "$_so"
+SYM_MS_SESS="$SYM_BASE/session.jsonl"
+printf '{"type":"assistant","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n' > "$SYM_MS_SESS"
+_so="$(cd "$SYM_BASE" && "$SYM_DIRECT/measure-session.py" "$SYM_MS_SESS" 2>&1)"; _src=$?
+check "direct symlink to scripts/measure-session.py locates prices.json via realpath (#133)" 0 "$_src" "USD" "$_so"
+_so="$("$SYM_DIRECT/inject-policy.sh" 2>&1)"; _src=$?
+check "direct symlink to hooks/inject-policy.sh reads policy-context.json (#133)" 0 "$_src" "additionalContext" "$_so"
+_so="$( { HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$SYM_DIRECT/check-agy.sh" >/dev/null; } 2>&1 )"; _src=$?
+check "direct symlink to hooks/check-agy.sh resolves auth-check.sh and exits 0 (#133)" 0 "$_src" "Consumer OAuth detected" "$_so"
+
 echo "== agy-delegate.sh: ACP transport =="
 # A fake `agy` whose --help advertises `acp` and whose `agy acp` is a scripted ACP server
 # (tests/fake-acp-agy.py). Every other section above uses the print-mode stub, whose
@@ -3257,6 +4743,12 @@ check "--transport bogus rejected" 1 "$rc" "invalid --transport" "$out"
 out=$(PATH="$TMP/min" "$DELEGATE" --transport acp --print-command "hi" 2>&1); rc=$?
 check "--transport acp dry run works without agy on PATH" 0 "$rc" "runs: agy acp" "$out"
 
+# mode-aware timeout scaling on ACP
+out=$(PATH="$TMP/acpbin:$PATH" "$DELEGATE" --approve edit --print-command "hi" 2>&1); rc=$?
+check "ACP --approve edit defaults timeout to 25m" 0 "$rc" "--timeout 25m" "$out"
+out=$(PATH="$TMP/acpbin:$PATH" "$DELEGATE" --approve read --print-command "hi" 2>&1); rc=$?
+check "ACP --approve read keeps default timeout at 5m" 0 "$rc" "--timeout 5m" "$out"
+
 # a normal turn
 STUB_ACP_MODE=ok acp_run "hello"
 check "ACP turn returns the reassembled reply" 0 "$rc" "ACP_OK model=gemini-4-hydrogen-high mode=default" "$out"
@@ -3272,17 +4764,30 @@ STUB_ACP_MODE=ok acp_run --continue "hello"
 check "ACP --continue resumes the newest session for this cwd" 0 "$rc" "start=resumed:prev-1" "$out"
 STUB_ACP_MODE=ok acp_run --conversation conv-42 "hello"
 check "ACP --conversation resumes that session" 0 "$rc" "start=resumed:conv-42" "$out"
+STUB_ACP_MODE=ok acp_run -r conv-42 "hello"
+check "ACP -r resumes that session" 0 "$rc" "start=resumed:conv-42" "$out"
+STUB_ACP_MODE=ok acp_run --resume=conv-42 "hello"
+check "ACP --resume= resumes that session" 0 "$rc" "start=resumed:conv-42" "$out"
 STUB_ACP_MODE=ok STUB_ACP_SESSIONS='[]' acp_run --continue "hello"
 check "ACP --continue with no history starts a new session" 0 "$rc" "start=new" "$out"
 python3 -c 'import sys; sys.stdout.write("x" * 200000)' > "$TMP/acp-big.txt"
 STUB_ACP_MODE=len acp_run - < "$TMP/acp-big.txt"
 check "ACP carries a 200 KB prompt over the pipe (no E2BIG)" 0 "$rc" "LEN=200000" "$out"
 
+# Go duration compatibility in agy_acp.py
+STUB_ACP_MODE=ok acp_run --timeout 1m30s "hello"
+check "ACP accepts compound Go duration (--timeout 1m30s)" 0 "$rc" "ACP_OK" "$out"
+STUB_ACP_MODE=ok acp_run --timeout 90 "hello"
+check "ACP accepts bare seconds (--timeout 90)" 0 "$rc" "ACP_OK" "$out"
+
 # model fallback: the ACP client reports an unknown model with print mode's
 # `Available models:` block, so the wrapper's one-hop fallback works unchanged.
 STUB_ACP_MODE=ok acp_run --tier pro "hello"
-check "ACP pro tier falls back in one hop when Carbon is not on the plan" 0 "$rc" "fell back to Gemini 4 Argon (High)" "$out"
+check "ACP pro tier falls back in one hop when Neon/Carbon are not on the plan" 0 "$rc" "fell back to Gemini 4 Argon (High)" "$out"
 check "ACP pro fallback runs on the fallback model" 0 "$rc" "model=gemini-4-argon-high" "$out"
+STUB_ACP_MODE=ok STUB_ACP_MODELS="Gemini 4 Hydrogen (High)|Gemini 4 Carbon (High)|Gemini 4 Argon (High)" acp_run --tier pro "hello"
+check "ACP pro tier falls back in one hop from Neon to Carbon when Carbon is on the plan" 0 "$rc" "fell back to Gemini 4 Carbon (High)" "$out"
+check "ACP pro Neon->Carbon fallback runs on Carbon" 0 "$rc" "model=gemini-4-carbon-high" "$out"
 STUB_ACP_MODE=ok acp_run -m "No Such Model" "hello"
 check "ACP unknown --model -> exit 14" 14 "$rc" "MODEL_UNAVAILABLE" "$out"
 
@@ -3311,12 +4816,34 @@ STUB_ACP_MODE=slow AGY_ACP_CANCEL_GRACE=5 acp_run --timeout 2s "hello"
 check "ACP --timeout cancels the turn -> exit 12" 12 "$rc" "TIMEOUT" "$out"
 check "ACP timeout keeps the partial reply" 12 "$rc" "PARTIAL" "$out"
 acp_check_log "ACP timeout sends session/cancel" "session/cancel"
+STUB_ACP_MODE=slow AGY_ACP_CANCEL_GRACE=5 acp_run --timeout 500ms "hello"
+check "ACP sub-second Go duration (--timeout 500ms) cancels cleanly -> exit 12" 12 "$rc" "TIMEOUT" "$out"
 t0=$(date +%s)
 STUB_ACP_MODE=linger STUB_ACP_LINGER=60 acp_run "hello"
 t1=$(date +%s)
 check "ACP turn succeeds even when agy acp lingers after EOF" 0 "$rc" "ACP_OK" "$out"
 if [ $(( t1 - t0 )) -lt 30 ]; then echo "ok: ACP client terminates a lingering agy acp ($(( t1 - t0 ))s)"; PASS=$((PASS+1));
 else echo "FAIL: ACP client waited $(( t1 - t0 ))s for a lingering agy acp"; FAIL=$((FAIL+1)); fi
+
+# Consumer OAuth policy guard, symlinked delegate, agy-job start parity, and doctor.sh under ACP
+HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 STUB_ACP_MODE=ok acp_run "hello"
+check "ACP blocks Consumer OAuth synchronously under AGY_BLOCK_CONSUMER_OAUTH=1 -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+if [ -s "$ACPLOG" ]; then
+  echo "FAIL: agy acp was spawned despite AGY_BLOCK_CONSUMER_OAUTH=1"; FAIL=$((FAIL+1))
+else echo "ok: AGY_BLOCK_CONSUMER_OAUTH=1 blocks before spawning agy acp"; PASS=$((PASS+1)); fi
+
+: > "$ACPLOG"
+_so="$(PATH="$TMP/acpbin:$PATH" STUB_ACP_LOG="$ACPLOG" AGY_ACP_SHUTDOWN_GRACE=3 "$SYM_DIRECT/agy-delegate.sh" "hello via symlink" 2>&1)"; _src=$?
+check "direct symlink to scripts/agy-delegate.sh runs over ACP and finds agy_acp.py (#133)" 0 "$_src" "ACP_OK" "$_so"
+
+JOB_ACP_OAUTH_REG="$TMP/job-acp-oauth-reg"; mkdir -p "$JOB_ACP_OAUTH_REG"
+out=$(ANTIGRAVITY_JOBS="$JOB_ACP_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$JOB" start --transport --print-command "hi" 2>&1); rc=$?
+check "agy-job start: '--print-command' as value of --transport does NOT bypass opt-in guard -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+out=$(ANTIGRAVITY_JOBS="$JOB_ACP_OAUTH_REG" HOME="$AH_CONS" AGY_BLOCK_CONSUMER_OAUTH=1 "$JOB" start --approve --print-command "hi" 2>&1); rc=$?
+check "agy-job start: '--print-command' as value of --approve does NOT bypass opt-in guard -> exit 11" 11 "$rc" '"status":"CONSUMER_OAUTH_BLOCKED"' "$out"
+
+doc_acp_out="$(PATH="$TMP/acpbin:$PATH" bash "$ROOT/scripts/doctor.sh" 2>&1)"
+check "doctor.sh reports ACP transport when agy --help advertises acp" 0 "$?" "delegation transport: ACP" "$doc_acp_out"
 
 echo ""
 if [ "$SKIP" -gt 0 ]; then

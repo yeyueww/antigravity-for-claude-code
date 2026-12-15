@@ -27,8 +27,8 @@
 #     plain-text fallback, non-empty stdout guarantee, and structured AGY_USAGE /
 #     AGY_SIGNAL telemetry on stderr.
 #   * Human-friendly Gemini 4 tier names (`flash` = Hydrogen High, `flash-lo` =
-#     Hydrogen Low, `pro` = Carbon High) with 1-hop `Available models:` pruning
-#     and a 6-hour fingerprinted warm fallback cache on plans without Carbon/Hydrogen.
+#     Hydrogen Low, `pro` = Neon High) with 1-hop `Available models:` pruning
+#     and a 6-hour fingerprinted warm fallback cache on plans without Neon/Carbon/Hydrogen.
 #
 # Usage:
 #   agy-delegate.sh [options] "the task prompt"
@@ -36,16 +36,20 @@
 #
 # Options:
 #   -t, --tier <flash|flash-lo|pro>  Model tier (default: flash = Gemini 4 Hydrogen High;
-#                                    flash-lo/lite = Hydrogen Low; pro = Gemini 4 Carbon High;
-#                                    power aliases: argon, flash-38)
+#                                    flash-lo/lite = Hydrogen Low; pro = Gemini 4 Neon High;
+#                                    power aliases: neon, carbon, argon, flash-38)
 #   -e, --effort <low|medium|high|xhigh|max>
 #                                    Reasoning effort override (rewrites tier display-name suffix,
 #                                    or passes --effort to agy for base slugs / gateway models)
 #   -d, --dir, --add-dir <path>      Add a workspace dir (repeatable)
-#       --timeout <dur>              Print-mode timeout, e.g. 10m, or 0 for unbounded (default: 5m)
-#       --read-only                  Enforce read-only session settings on agy >= 1.4.10
-#                                    (agentMode="", toolPermission="request-review", allow=[]);
-#                                    neutralizes agy 1.5.7+ default Auto mode
+#       --timeout <dur>              Turn/print-mode timeout, e.g. 10m, 900s, bare seconds 900, or 0 for
+#                                    unbounded (default: 5m for read/plan; 25m for write runs with
+#                                    --mode accept-edits, --mode auto, --yolo, or write/execute --approve)
+#       --read-only                  Enforce strict workspace read-only session settings on agy >= 1.4.10
+#                                    (agentMode="", allowNonWorkspaceAccess=false, toolPermission="request-review",
+#                                    allow=[], ask=["write_file(*)","command(*)"]); disables agy 1.5.7+ default
+#                                    Auto mode (incl. 1.5.14+ outside-workspace reads and 1.5.16+ outside-workspace
+#                                    VCS-repo & additive writes). Conflicts with --yolo, --settings, or --mode accept-edits|auto
 #       --allow-url                  With --read-only (or standalone), permit URL fetches
 #                                    (read_url(*)) while keeping writes and shell commands blocked
 #       --settings <json>            Pass ephemeral per-session settings JSON (agy >= 1.4.10)
@@ -56,12 +60,14 @@
 #       --digest                     Append a digest-only output contract to the prompt
 #                                    (ingest digests, not raw dumps — the biggest cost lever)
 #       --mode <accept-edits|plan|auto> agy execution mode (agy >= 1.1.0; auto >= 1.3.5). On agy 1.5.7+,
-#                                    accept-edits auto-approves write_file inside --dir/--add-dir
+#                                    accept-edits auto-approves write_file inside --dir/--add-dir only
 #                                    (never shell commands or outside paths); on agy 1.1.13–1.5.6 it
 #                                    was not a headless write grant and denied like a plain write.
-#                                    plan: strategize only. auto: dynamic plan/execute.
+#                                    plan: strategize only. auto (default on agy 1.5.7+ when OS sandbox
+#                                    is active): workspace edits + sandboxed/vetted commands, plus outside-workspace
+#                                    reads (1.5.14+) and outside-workspace VCS-repo & additive writes (1.5.16+).
 #   -c, --continue                   Resume the most recent agy conversation (stateful)
-#       --conversation <id>          Resume a specific agy conversation by ID (stateful)
+#   -r, --resume, --conversation <id> Resume a specific agy conversation by ID (stateful)
 #   -m, --model <exact name>         Use an exact agy model (any from `agy models`: Gemini/Claude/GPT…)
 #       --allow-slash-commands       Keep agy's leading `/command` expansion enabled in print mode
 #                                    (by default --disable-slash-commands is passed when MODE != plan
@@ -77,7 +83,8 @@
 #                                    only `agy --help` is probed, to pick the transport)
 #   -h, --help                       Show this help
 #
-# Exit codes: 0 ok | 1 usage | 2 agy failed | 3 empty | 10 quota | 11 auth | 12 timeout
+# Exit codes: 0 ok | 1 usage | 2 agy failed | 3 empty | 10 quota / prepaid balance
+#             | 11 auth / policy blocked (AGY_BLOCK_CONSUMER_OAUTH=1) / runtime ToS 403 | 12 timeout
 #             |    (agy's own, the wall-clock guard, or — agy 1.1.28+ — a --print-timeout that
 #             |    expired mid-turn or while waiting on background tasks: agy 1.1.28–1.4.x returns
 #             |    the PARTIAL reply with rc 0, and agy 1.5.0+ exits 3 with finished_reason /
@@ -89,9 +96,12 @@
 #             | 15 permission denied — a tool needed permission headless. BOTH shapes:
 #             |    the soft deny (rc 0, empty stdout, "auto-denied" on stderr — agy 1.1.3+, and
 #             |    again from 1.1.20; since 1.1.27 the envelope also names the tool in
-#             |    denied_actions, measured on 1.2.0) and 1.1.13's hard error (rc 1, "user
-#             |    denied permission", 1.1.13-1.1.19). Add a permissions.allow rule, or --yolo.
+#             |    denied_actions, measured on 1.2.0, with stderr tool-name fallback when absent)
+#             |    and 1.1.13's hard error (rc 1, "user denied permission", 1.1.13-1.1.19).
+#             |    Add a permissions.allow rule, or --yolo.
 #             |    URL reads need a grant too since 1.1.28 (read_url(<target>), --allow-url, or --yolo).
+#             | 16 cli flag/option error (CLI_FLAG_ERROR) — agy rejected a CLI flag or option
+#             |    value (e.g. invalid --settings JSON, invalid --json-schema, or unknown flag)
 #
 # On a classifiable failure, a machine-readable line is printed to stderr so
 # orchestrators (e.g. agy-job.sh) can react without scraping prose:
@@ -105,18 +115,35 @@ set -euo pipefail
 
 # Claude Code injects userConfig options as CLAUDE_PLUGIN_OPTION_* into HOOKS only,
 # never into Bash-tool subshells (#101). Load them from settings.json when unset.
+_src="$0"; _i=0
+while [ -L "$_src" ] && [ "$_i" -lt 40 ]; do
+  _i=$((_i + 1))
+  _dir="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+  _src="$(readlink -- "$_src")" || exit 1
+  case "$_src" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) _src="$_dir/$_src" ;; esac
+done
+if [ -L "$_src" ]; then
+  echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+  exit 1
+fi
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+unset _src _dir _i
 # shellcheck source=lib/plugin-options.sh
-. "$(cd "$(dirname "$0")" && pwd)/lib/plugin-options.sh"
+. "$SCRIPT_DIR/lib/plugin-options.sh"
 load_plugin_options
+# shellcheck source=lib/auth-check.sh
+. "$SCRIPT_DIR/lib/auth-check.sh"
 
 TIER="${CLAUDE_PLUGIN_OPTION_DEFAULT_TIER:-flash}"
-TIMEOUT="${CLAUDE_PLUGIN_OPTION_TIMEOUT:-5m}"
+TIMEOUT=""
+TIMEOUT_EXPLICIT=0
 TIER_EXPLICIT=0
 MODEL=""
 EFFORT=""
 READ_ONLY=0
 ALLOW_URL=0
 CUSTOM_SETTINGS=""
+SETTINGS_EXPLICIT=0
 JSON_SCHEMA=""
 YOLO=0
 SANDBOX=0
@@ -130,7 +157,7 @@ ALLOW_SLASH=0
 PRINT_CMD=0
 TRANSPORT="${AGY_TRANSPORT:-${CLAUDE_PLUGIN_OPTION_TRANSPORT:-auto}}"
 APPROVE=""
-ACP_CLIENT="$(cd "$(dirname "$0")" && pwd)/lib/agy_acp.py"
+ACP_CLIENT="$SCRIPT_DIR/lib/agy_acp.py"
 DENIED_ACTIONS=""   # tool names from the envelope's denied_actions (agy 1.1.27+), for the message
 
 die() { echo "agy-delegate: $*" >&2; exit 1; }
@@ -180,16 +207,17 @@ tier_cache_file() {
 }
 
 tier_cache_key() {
-  local bin app oauth_present="0"
+  local bin app oauth_present="0" gw_env=""
   bin="$(command -v agy 2>/dev/null || true)"
   app="$HOME/.gemini/antigravity-cli"
   [ -s "$app/antigravity-oauth-token" ] && oauth_present="1"
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  gw_env="${AGY_LLM_GATEWAY_URL:-${AGY_GATEWAY_URL:-}}"
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     "$bin" "$(file_stat_sig "$bin")" \
     "$oauth_present" \
     "$(file_content_sig "$app/settings.json")" \
     "$(file_content_sig "$app/cache/onboarding.json")" \
-    "${AGY_ADC_AUTH:-}" "${GEMINI_API_KEY:+1}" \
+    "${AGY_ADC_AUTH:-}" "${GEMINI_API_KEY:+1}" "${gw_env:+1}" \
     "${GOOGLE_CLOUD_PROJECT:-}" "${GOOGLE_CLOUD_LOCATION:-}" | tr '\t\r\n' '   '
 }
 
@@ -301,11 +329,21 @@ effort_display_label() {
   esac
 }
 
-# Rewrite `(Low|Medium|High|XHigh|Max)` at the end of a display name ($1) to effort ($2).
-# Returns 0 and prints the rewritten name when $1 has a parenthesized effort suffix; returns 1
-# when $1 is an effortless name/slug (caller should pass `--effort` directly to agy).
+# Rewrite `(Low|Medium|High|XHigh|Max)` at the end of a display name ($1) to effort ($2),
+# respecting per-family effort caps (`max` -> `xhigh` on Hydrogen/Neon; `xhigh|max` -> `high`
+# on Carbon/Argon/Flash; non-low -> `high` on 3.1 Pro). Returns 0 and prints the rewritten
+# name when $1 has a parenthesized effort suffix; returns 1 when $1 is an effortless name/slug
+# (caller should pass `--effort` directly to agy).
 rewrite_display_effort() {
   local m="$1" eff="$2" lbl prefix
+  case "$m" in
+    *"Hydrogen"*|*"Neon"*)
+      [ "$eff" = "max" ] && eff="xhigh" ;;
+    *"3.1 Pro ("*)
+      case "$eff" in low) eff="low" ;; *) eff="high" ;; esac ;;
+    *"Carbon"*|*"Argon"*|*"Flash ("*)
+      case "$eff" in xhigh|max) eff="high" ;; esac ;;
+  esac
   lbl="$(effort_display_label "$eff")"
   shopt -s nocasematch
   case "$m" in
@@ -319,20 +357,12 @@ rewrite_display_effort() {
   return 1
 }
 
-# Adapt a fallback model ($1) to a requested effort ($2), respecting per-family effort caps
-# (e.g. xhigh/max caps to High on Carbon/Argon/Flash/3.1 Pro; medium maps to High on 3.1 Pro).
+# Adapt a fallback model ($1) to a requested effort ($2), leaving effortless names (e.g.
+# "Gemini 3.1 Pro" or "Gemini 3.5 Flash") unchanged.
 adapt_fallback_effort() {
-  local m="$1" eff="$2" eff_use="$2"
+  local m="$1" eff="$2"
   [ -n "$eff" ] || { printf '%s' "$m"; return 0; }
-  case "$m" in
-    *"Hydrogen"*)
-      [ "$eff_use" = "max" ] && eff_use="xhigh" ;;
-    *"3.1 Pro ("*)
-      case "$eff_use" in low) eff_use="low" ;; *) eff_use="high" ;; esac ;;
-    *"Carbon"*|*"Argon"*|*"Flash ("*)
-      case "$eff_use" in xhigh|max) eff_use="high" ;; esac ;;
-  esac
-  rewrite_display_effort "$m" "$eff_use" || printf '%s' "$m"
+  rewrite_display_effort "$m" "$eff" || printf '%s' "$m"
 }
 
 # True when an agy error blob says the requested --model does not exist or is unavailable
@@ -392,6 +422,131 @@ signal() {
   tee_usage "$line"
 }
 
+# True when agy exited before starting a run because it rejected a CLI flag, option value,
+# or positional argument (Go flag.CommandLine.Parse errors + `Usage of agy:` on rc 2, or
+# pre-flight --settings / --json-schema / --input-format validation errors on rc 1/2).
+# Checked BEFORE permission and timeout classifiers because `Usage of agy:` mentions both
+# `--dangerously-skip-permissions` and `--print-timeout`.
+cli_flag_error_blob() {
+  local b="$1" rc="${2:-1}"
+  shopt -s nocasematch
+  case "$b" in
+    *"flag provided but not defined"*|*"flags provided but not defined"*|\
+    *"unknown flag"*|*"unknown shorthand flag"*|*"flag needs an argument"*|\
+    *"invalid boolean value"*|*"invalid value "*" for flag "*|\
+    *"missing unit in duration"*|*"unknown unit "*" in duration"*|\
+    *"invalid --json-schema"*|*"reading --json-schema"*|*"--json-schema can only be used"*|\
+    *"reading --settings file"*|*"--settings must be a json object"*|\
+    *"invalid --settings"*|*"error: --settings:"*|\
+    *"unknown --input-format"*|*"--input-format "*" requires --output-format"*|\
+    *"--print and --prompt-interactive are mutually exclusive"*|\
+    *"as its prompt, so the intended prompt was left"*|*"error: unexpected argument "*)
+      shopt -u nocasematch; return 0 ;;
+  esac
+  shopt -u nocasematch
+  if [ "$rc" -eq 2 ]; then
+    case "$b" in
+      "Usage of "*|*$'\n'"Usage of "*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+# Fallback when JSON `.denied_actions` (agy 1.1.27+) is absent or empty (plain-text mode,
+# agy 1.1.3–1.1.26 soft-denies, or hard-error denials): extract ONLY tool/action identifiers
+# from diagnostic text ($ERR / $JSON_ERROR — never $OUT model replies), never paths or args.
+extract_denied_actions() {
+  local raw="${1:-}" cands="" out="" line lc seg q rest tok prefix
+  [ -n "$raw" ] || return 0
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [ -n "$line" ] || continue
+    lc="$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"
+    case "$lc" in
+      *"required the "*\"*" permission"*)
+        seg="$line"
+        shopt -s nocasematch
+        seg="${seg#*required the }"
+        seg="${seg%% permission*}"
+        shopt -u nocasematch
+        rest="$seg"
+        while :; do
+          case "$rest" in
+            *\"*\"*)
+              rest="${rest#*\"}"
+              q="${rest%%\"*}"
+              case "$q" in ''|*[!A-Za-z0-9_:-]*|[!A-Za-z_]*) ;; *) cands="$cands $q" ;; esac
+              rest="${rest#*\"}" ;;
+            *) break ;;
+          esac
+        done ;;
+    esac
+    case "$lc" in
+      *\"*" tool"*"require"*"approval"*)
+        seg="$line"
+        shopt -s nocasematch
+        seg="${seg%% tool*}"
+        shopt -u nocasematch
+        rest="$seg"
+        while :; do
+          case "$rest" in
+            *\"*\"*)
+              rest="${rest#*\"}"
+              q="${rest%%\"*}"
+              case "$q" in ''|*[!A-Za-z0-9_:-]*|[!A-Za-z_]*) ;; *) cands="$cands $q" ;; esac
+              rest="${rest#*\"}" ;;
+            *) break ;;
+          esac
+        done ;;
+    esac
+    case "$lc" in
+      *"permission check failed for "*)
+        rest="$line"
+        shopt -s nocasematch
+        rest="${rest#*permission check failed for }"
+        shopt -u nocasematch
+        tok="${rest%%[!A-Za-z0-9_:-]*}"
+        case "$tok" in ''|*[!A-Za-z0-9_:-]*|[!A-Za-z_]*) ;; *) cands="$cands $tok" ;; esac ;;
+    esac
+    case "$lc" in
+      *"denied permission for "*)
+        rest="$line"
+        shopt -s nocasematch
+        rest="${rest#*denied permission for }"
+        shopt -u nocasematch
+        tok="${rest%%[!A-Za-z0-9_:-]*}"
+        case "$tok" in ''|*[!A-Za-z0-9_:-]*|[!A-Za-z_]*) ;; *) cands="$cands $tok" ;; esac ;;
+    esac
+    case "$lc" in
+      *"auto-denied"*|*"denied permission"*|*"permission denied"*)
+        rest="$line"
+        while :; do
+          case "$rest" in
+            *\(*)
+              prefix="${rest%%\(*}"
+              rest="${rest#*\(}"
+              case "$rest" in s\)*) continue ;; esac
+              tok="${prefix##*[!A-Za-z0-9_:-]}"
+              case "$tok" in ''|*[!A-Za-z0-9_:-]*|[!A-Za-z_]*) ;; *) cands="$cands $tok" ;; esac ;;
+            *) break ;;
+          esac
+        done ;;
+    esac
+  done <<EOF
+$raw
+EOF
+  for tok in $cands; do
+    case "$tok" in
+      tool|tools|action|actions|permission|permissions|rule|rules|e|g) continue ;;
+    esac
+    case " $out " in
+      *" $tok "*) ;;
+      *) out="${out:+$out }$tok" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 permission_denied() {   # $1 = "shown" when the caller already echoed $ERR
   if [ "${1:-}" != shown ] && [ -s "$ERR" ]; then
     cat "$ERR" >&2
@@ -418,24 +573,60 @@ usage() { sed -n '/^# Usage:/,/^# Exit codes:/p' "$0" | sed 's/^# \{0,1\}//'; ex
 
 # --- map a tier to an exact agy model name (see `agy models`) ---
 # Primary 3-tier Gemini 4 lineup: flash = Hydrogen (High), flash-lo = Hydrogen (Low),
-# pro = Carbon (High); plus power/cost aliases argon and flash-38.
+# pro = Neon (High); plus power/cost aliases neon, carbon, argon, and flash-38.
 model_for_tier() {
   case "$1" in
     flash)         echo "${CLAUDE_PLUGIN_OPTION_TIER_FLASH:-Gemini 4 Hydrogen (High)}" ;;
     flash-lo|lite) echo "${CLAUDE_PLUGIN_OPTION_TIER_FLASH_LO:-Gemini 4 Hydrogen (Low)}" ;;
-    pro)           echo "${CLAUDE_PLUGIN_OPTION_TIER_PRO:-Gemini 4 Carbon (High)}" ;;
+    pro)           echo "${CLAUDE_PLUGIN_OPTION_TIER_PRO:-Gemini 4 Neon (High)}" ;;
+    neon)          echo "${CLAUDE_PLUGIN_OPTION_TIER_NEON:-Gemini 4 Neon (High)}" ;;
+    carbon)        echo "${CLAUDE_PLUGIN_OPTION_TIER_CARBON:-Gemini 4 Carbon (High)}" ;;
     argon)         echo "${CLAUDE_PLUGIN_OPTION_TIER_ARGON:-Gemini 4 Argon (High)}" ;;
     flash-38)      echo "${CLAUDE_PLUGIN_OPTION_TIER_FLASH_38:-Gemini 3.8 Flash (High)}" ;;
-    *) die "unknown tier '$1' (use flash | flash-lo | lite | pro | argon | flash-38)" ;;
+    *) die "unknown tier '$1' (use flash | flash-lo | lite | pro | neon | carbon | argon | flash-38)" ;;
   esac
 }
 
 on_wsl() { [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; }
 
 on_windows_native() {
-  case "${OSTYPE:-}" in msys*|cygwin*|win32) return 0 ;; esac
+  case "${OSTYPE:-}" in msys*|cygwin*|win32*) return 0 ;; esac
+  [ -n "${MSYSTEM:-}" ] && return 0
   case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
   return 1
+}
+
+# Reject Windows UNC (\\server\share, //server/share on Windows/MSYS/Cygwin), Win32 device
+# (\\.\, \\?\), and NT object (\??\, /??/) paths before any filesystem stat or CLI handoff
+# so path arguments never trigger outbound SMB/NTLM lookups (agy 1.5.14 parity; preserves POSIX ///foo).
+reject_unc_or_device_path() {
+  local flag="$1" p="$2"
+  case "$p" in
+    '\\'*)  die "option '$flag' rejects UNC or Win32 device path '$p'" ;;
+    '\??'*) die "option '$flag' rejects NT object path '$p'" ;;
+    '/??'*) die "option '$flag' rejects NT object path '$p'" ;;
+    '//'*)
+      case "$p" in
+        '///'*) ;;
+        *)
+          if on_windows_native; then
+            die "option '$flag' rejects UNC path '$p'"
+          fi ;;
+      esac ;;
+  esac
+}
+
+# Validate and record a conversation ID from -r / --resume / --conversation (normalizing to CONV_ID).
+set_conv_id() {
+  local flag="$1" val="$2"
+  case "$val" in
+    ''|*[[:space:]]*) die "option '$flag' requires a non-empty conversation ID without whitespace" ;;
+    -*) die "option '$flag' requires a conversation ID, got option '$val'" ;;
+  esac
+  if [ -n "$CONV_ID" ] && [ "$CONV_ID" != "$val" ]; then
+    die "conflicting conversation IDs: '$CONV_ID' vs '$val'"
+  fi
+  CONV_ID="$val"
 }
 
 timeout_cmd() {
@@ -444,25 +635,136 @@ timeout_cmd() {
   return 1
 }
 
+# Validate and normalize a timeout string to a non-negative ASCII Go duration:
+# - Bare non-negative integer seconds (`900` -> `900s`, `0` -> `0s`).
+# - Non-negative Go duration (`5m`, `1h30m`, `500ms`, `1.5m`, `100µs` -> `100us`).
+# - Returns 1 on empty, negative, or non-Go-duration values.
+normalize_timeout() {
+  local d="${1:-}" out="" rem intpart dot frac u u_us1=$'\xc2\xb5s' u_us2=$'\xce\xbc''s'
+  [ -n "$d" ] || return 1
+  case "$d" in
+    *[!0-9]*) ;;
+    *)
+      [ "${#d}" -le 12 ] || return 1
+      printf '%ds' "$(( 10#$d ))"
+      return 0 ;;
+  esac
+  rem="$d"
+  while [ -n "$rem" ]; do
+    intpart=""
+    while :; do
+      case "$rem" in
+        [0-9]*) intpart="${intpart}${rem%"${rem#?}"}"; rem="${rem#?}" ;;
+        *) break ;;
+      esac
+    done
+    dot=""; frac=""
+    case "$rem" in
+      .*)
+        dot="."
+        rem="${rem#.}"
+        while :; do
+          case "$rem" in
+            [0-9]*) frac="${frac}${rem%"${rem#?}"}"; rem="${rem#?}" ;;
+            *) break ;;
+          esac
+        done ;;
+    esac
+    [ -n "$intpart" ] || [ -n "$frac" ] || return 1
+    [ "${#intpart}" -le 12 ] || return 1
+    case "$rem" in
+      ns*)        u="ns"; rem="${rem#??}" ;;
+      us*)        u="us"; rem="${rem#??}" ;;
+      "$u_us1"*)  u="us"; rem="${rem#"$u_us1"}" ;;
+      "$u_us2"*)  u="us"; rem="${rem#"$u_us2"}" ;;
+      ms*)        u="ms"; rem="${rem#??}" ;;
+      s*)         u="s";  rem="${rem#?}" ;;
+      m*)         u="m";  rem="${rem#?}" ;;
+      h*)         u="h";  rem="${rem#?}" ;;
+      *)          return 1 ;;
+    esac
+    out="${out}${intpart}${dot}${frac}${u}"
+  done
+  printf '%s' "$out"
+  return 0
+}
+
+# Self-contained outer wall-clock guard calculator (extracted standalone by tests/run-tests.sh;
+# do not call external helpers or place `}` at column 0 before function end).
 outer_timeout_secs() {
-  local d="${1:-5m}" n unit secs min_pad
-  n="${d%[smh]}"; unit="${d#"$n"}"
-  case "$n" in (*[!0-9]*|'') n=300; unit=s ;; esac
-  case "$unit" in
-    h) secs=$(( n * 3600 )) ;;
-    m) secs=$(( n * 60 )) ;;
-    s|'') secs=$(( n )) ;;
-    *) secs=$(( n )) ;;
+  local d="${1:-5m}" rem intpart frac f3 u total_ms=0 any_pos=0 secs min_pad pad
+  local u_us1=$'\xc2\xb5s' u_us2=$'\xce\xbc''s'
+  case "$d" in
+    *[!0-9]*)
+      rem="$d"
+      while [ -n "$rem" ]; do
+        intpart=""
+        while :; do
+          case "$rem" in
+            [0-9]*) intpart="${intpart}${rem%"${rem#?}"}"; rem="${rem#?}" ;;
+            *) break ;;
+          esac
+        done
+        frac=""
+        case "$rem" in
+          .*)
+            rem="${rem#.}"
+            while :; do
+              case "$rem" in
+                [0-9]*) frac="${frac}${rem%"${rem#?}"}"; rem="${rem#?}" ;;
+                *) break ;;
+              esac
+            done ;;
+        esac
+        if [ -z "$intpart" ] && [ -z "$frac" ]; then total_ms=300000; any_pos=1; break; fi
+        if [ "${#intpart}" -gt 9 ]; then intpart="${intpart:0:9}"; fi
+        case "$rem" in
+          ns*)        u="ns"; rem="${rem#??}" ;;
+          us*)        u="us"; rem="${rem#??}" ;;
+          "$u_us1"*)  u="us"; rem="${rem#"$u_us1"}" ;;
+          "$u_us2"*)  u="us"; rem="${rem#"$u_us2"}" ;;
+          ms*)        u="ms"; rem="${rem#??}" ;;
+          s*)         u="s";  rem="${rem#?}" ;;
+          m*)         u="m";  rem="${rem#?}" ;;
+          h*)         u="h";  rem="${rem#?}" ;;
+          *)          total_ms=300000; any_pos=1; break ;;
+        esac
+        case "${intpart}${frac}" in *[1-9]*) any_pos=1 ;; esac
+        [ -n "$intpart" ] || intpart="0"
+        f3="${frac}000"
+        f3="${f3%"${f3#???}"}"
+        case "$u" in
+          h)  total_ms=$(( total_ms + 10#$intpart * 3600000 + 10#$f3 * 3600 )) ;;
+          m)  total_ms=$(( total_ms + 10#$intpart * 60000 + 10#$f3 * 60 )) ;;
+          s)  total_ms=$(( total_ms + 10#$intpart * 1000 + 10#$f3 )) ;;
+          ms) total_ms=$(( total_ms + 10#$intpart + (10#$f3 > 0 ? 1 : 0) )) ;;
+          us) total_ms=$(( total_ms + (10#$intpart + 999) / 1000 )) ;;
+          ns) total_ms=$(( total_ms + (10#$intpart + 999999) / 1000000 )) ;;
+        esac
+      done
+      if [ "$any_pos" -eq 0 ]; then
+        secs=0
+      else
+        secs=$(( (total_ms + 999) / 1000 ))
+        [ "$secs" -lt 1 ] && secs=1
+      fi
+      ;;
+    '')
+      secs=300 ;;
+    *)
+      if [ "${#d}" -gt 9 ]; then secs=999999999; else secs=$(( 10#$d )); fi ;;
   esac
   [ "$secs" -eq 0 ] && { echo 0; return 0; }
   min_pad="${_AGY_OUTER_MIN_PAD:-35}"
   case "$min_pad" in (*[!0-9]*|'') min_pad=35 ;; esac
-  local pad=$(( secs / 4 ))
+  pad=$(( secs / 4 ))
   [ "$pad" -lt "$min_pad" ] && pad="$min_pad"
   [ "$pad" -gt 120 ] && pad=120
   echo $(( secs + pad ))
 }
 
+# Keep this option table in sync with scripts/agy-job.sh `start)` pre-flight option
+# scanner and hooks/validate-delegate-bash.sh DELEGATE_*_OPTS (pinned by tests/run-tests.sh).
 while [ $# -gt 0 ]; do
   case "$1" in
     -t|--tier)          need "$#" "$1"; TIER="$2"; TIER_EXPLICIT=1; shift 2 ;;
@@ -470,12 +772,26 @@ while [ $# -gt 0 ]; do
                         case "$EFFORT" in low|medium|high|xhigh|max) ;;
                           *) die "invalid --effort '$EFFORT' (use low | medium | high | xhigh | max)" ;;
                         esac ;;
-    -d|--dir|--add-dir) need "$#" "$1"; ADD_DIRS+=("$2"); shift 2 ;;
-    --timeout)          need "$#" "$1"; TIMEOUT="$2"; shift 2 ;;
+    -d|--dir|--add-dir) need "$#" "$1"
+                        [ -n "$2" ] || die "option '$1' needs a directory path"
+                        reject_unc_or_device_path "$1" "$2"
+                        ADD_DIRS+=("$2"); shift 2 ;;
+    --dir=*|--add-dir=*) d_flag="${1%%=*}"; d_val="${1#*=}"
+                        [ -n "$d_val" ] || die "option '$d_flag' needs a directory path"
+                        reject_unc_or_device_path "$d_flag" "$d_val"
+                        ADD_DIRS+=("$d_val"); shift ;;
+    --timeout)          need "$#" "$1"
+                        if ! TIMEOUT="$(normalize_timeout "$2")"; then
+                          die "invalid --timeout '$2' (expected Go duration like 5m, 300s, 1h30m, bare seconds like 900, or 0 for unbounded)"
+                        fi
+                        TIMEOUT_EXPLICIT=1; shift 2 ;;
     --read-only)        READ_ONLY=1; shift ;;
     --allow-url)        READ_ONLY=1; ALLOW_URL=1; shift ;;
-    --settings)         need "$#" "$1"; CUSTOM_SETTINGS="$2"; shift 2 ;;
-    --json-schema)      need "$#" "$1"; JSON_SCHEMA="$2"; shift 2 ;;
+    --settings)         need "$#" "$1"; CUSTOM_SETTINGS="$2"; SETTINGS_EXPLICIT=1; shift 2 ;;
+    --settings=*)       CUSTOM_SETTINGS="${1#*=}"; SETTINGS_EXPLICIT=1; shift ;;
+    --json-schema)      need "$#" "$1"; reject_unc_or_device_path "$1" "$2"; JSON_SCHEMA="$2"; shift 2 ;;
+    --json-schema=*)    s_val="${1#*=}"; [ -n "$s_val" ] || die "option '--json-schema' needs a value"
+                        reject_unc_or_device_path "--json-schema" "$s_val"; JSON_SCHEMA="$s_val"; shift ;;
     --yolo)             YOLO=1; shift ;;
     --sandbox)          SANDBOX=1; shift ;;
     --digest)           DIGEST=1; shift ;;
@@ -484,7 +800,8 @@ while [ $# -gt 0 ]; do
                           *) die "invalid --mode '$MODE' (use accept-edits | plan | auto; agy >= 1.1.0, auto >= 1.3.5)" ;;
                         esac ;;
     -c|--continue)      CONTINUE=1; shift ;;
-    --conversation)     need "$#" "$1"; CONV_ID="$2"; shift 2 ;;
+    -r|--resume|--conversation) need "$#" "$1"; set_conv_id "$1" "$2"; shift 2 ;;
+    --resume=*|--conversation=*) set_conv_id "${1%%=*}" "${1#*=}"; shift ;;
     -m|--model)         need "$#" "$1"; MODEL="$2"; shift 2 ;;
     --allow-slash-commands) ALLOW_SLASH=1; shift ;;
     --transport)        need "$#" "$1"; TRANSPORT="$2"; shift 2 ;;
@@ -498,6 +815,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$CONTINUE" -eq 1 ] && [ -n "$CONV_ID" ]; then
+  die "cannot combine --continue (-c) with --conversation / --resume (-r)"
+fi
+if [ "$READ_ONLY" -eq 1 ]; then
+  ro_flag="--read-only"
+  [ "$ALLOW_URL" -eq 1 ] && ro_flag="--read-only/--allow-url"
+  [ "$YOLO" -eq 1 ] && die "cannot combine $ro_flag with --yolo (--dangerously-skip-permissions overrides read-only settings)"
+  [ "$SETTINGS_EXPLICIT" -eq 1 ] && die "cannot combine $ro_flag with --settings (custom session settings override read-only settings)"
+  case "$MODE" in
+    accept-edits|auto) die "cannot combine $ro_flag with --mode $MODE (agent mode overrides read-only settings)" ;;
+  esac
+fi
+
 [ -n "$PROMPT" ] || die "no prompt given (pass a string, or '-' to read stdin)"
 TRANSPORT="$(printf '%s' "$TRANSPORT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 case "$TRANSPORT" in
@@ -506,6 +836,38 @@ case "$TRANSPORT" in
   *) die "invalid --transport '$TRANSPORT' (use auto | acp | print)" ;;
 esac
 [ -n "$APPROVE" ] && [ "$TRANSPORT" = "print" ] && die "--approve needs the ACP transport (drop --transport print)"
+
+# Resolve effective timeout when --timeout was not explicitly passed. Precedence:
+#   explicit --timeout > AGY_TIMEOUT > CLAUDE_PLUGIN_OPTION_TIMEOUT > mode-aware default
+#   (25m for write runs under --mode accept-edits / --mode auto / --yolo / write or execute --approve;
+#   5m for read/plan).
+if [ "$TIMEOUT_EXPLICIT" -eq 0 ]; then
+  default_to="5m"
+  is_write_approve=0
+  if [ -n "$APPROVE" ]; then
+    approve_lc="$(printf '%s' "$APPROVE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case ",$approve_lc," in
+      *,edit,*|*,delete,*|*,move,*|*,execute,*|*,all,*|*,write_file,*|*,edit_file,*|*,run_command,*) is_write_approve=1 ;;
+    esac
+  fi
+  if [ "$READ_ONLY" -eq 0 ] && [ "$MODE" != "plan" ] && { [ "$YOLO" -eq 1 ] || [ "$MODE" = "accept-edits" ] || [ "$MODE" = "auto" ] || [ "$is_write_approve" -eq 1 ]; }; then
+    default_to="25m"
+  fi
+  if [ -n "${AGY_TIMEOUT:-}" ]; then
+    if ! TIMEOUT="$(normalize_timeout "$AGY_TIMEOUT")"; then
+      echo "agy-delegate: invalid AGY_TIMEOUT '$AGY_TIMEOUT' (expected Go duration or bare seconds); using $default_to" >&2
+      TIMEOUT="$default_to"
+    fi
+  elif [ -n "${CLAUDE_PLUGIN_OPTION_TIMEOUT:-}" ]; then
+    if ! TIMEOUT="$(normalize_timeout "$CLAUDE_PLUGIN_OPTION_TIMEOUT")"; then
+      echo "agy-delegate: invalid timeout option '$CLAUDE_PLUGIN_OPTION_TIMEOUT' (expected Go duration or bare seconds); using $default_to" >&2
+      TIMEOUT="$default_to"
+    fi
+  else
+    TIMEOUT="$default_to"
+  fi
+fi
+
 if [ "$PRINT_CMD" -ne 1 ] && ! command -v agy >/dev/null 2>&1; then
   echo "agy-delegate: 'agy' not found on PATH — install the Antigravity CLI first" >&2
   signal AGY_MISSING "agy not on PATH"
@@ -523,7 +885,7 @@ if [ -z "$MODEL" ]; then
     MODEL="$CLAUDE_PLUGIN_OPTION_DEFAULT_MODEL"
   else
     case "$TIER" in
-      flash|flash-lo|lite|pro|argon|flash-38) ;;
+      flash|flash-lo|lite|pro|neon|carbon|argon|flash-38) ;;
       *) echo "agy-delegate: invalid default tier '$TIER' (set CLAUDE_PLUGIN_OPTION_DEFAULT_TIER to flash|flash-lo|pro); using flash" >&2; TIER="flash" ;;
     esac
     MODEL="$(model_for_tier "$TIER")"
@@ -545,6 +907,16 @@ if [ -n "$EFFORT" ]; then
   fi
 fi
 
+# Optional pre-flight Consumer OAuth policy guard (skipped on --print-command dry runs).
+# Default-allow since v0.32.2 (unmodified `agy -p` as a tool/subagent is permitted under
+# the 2026-12-01 Antigravity Terms & FAQ). When AGY_BLOCK_CONSUMER_OAUTH=1|true|on is set
+# (and AGY_ALLOW_CONSUMER_OAUTH is not truthy), fails closed ONLY on high-confidence
+# Consumer OAuth (`consumer` + `high`); ambiguous (`unknown_oauth`) and fresh (`unknown`)
+# states pass through without false positives.
+if [ "$PRINT_CMD" -ne 1 ]; then
+  agy_guard_consumer_oauth "agy-delegate" "$CUSTOM_SETTINGS" "$MODEL" || exit $?
+fi
+
 # WSL gotcha: agy reads --add-dir over the /mnt/* Windows mount via a slow 9p bridge.
 if on_wsl; then
   for d in "${ADD_DIRS[@]:-}"; do
@@ -555,13 +927,13 @@ if on_wsl; then
   done
 fi
 
-# Heads-up: a likely write task with no visible write grant (--yolo or agy 1.5.7+ --mode accept-edits).
+# Heads-up: a likely write task with no explicit write grant (--yolo, --mode auto, --mode accept-edits, or --approve).
 # Suppress when --read-only is explicitly requested.
-if [ "$YOLO" -eq 0 ] && [ "$MODE" != "accept-edits" ] && [ "$READ_ONLY" -eq 0 ] && [ -z "$APPROVE" ] && [ "$PRINT_CMD" -ne 1 ]; then
+if [ "$YOLO" -eq 0 ] && [ "$MODE" != "accept-edits" ] && [ "$MODE" != "auto" ] && [ "$READ_ONLY" -eq 0 ] && [ -z "$APPROVE" ] && [ "$PRINT_CMD" -ne 1 ]; then
   shopt -s nocasematch
   case "$PROMPT" in
     *implement*|*scaffold*|*migrate*|*refactor*|*"write the file"*|*"create the file"*|*"edit the file"*)
-      echo "agy-delegate: note: this looks like a write task and no explicit write grant (--yolo or, on agy 1.5.7+, --mode accept-edits) is set. Without a write grant, headless agy will NOT touch your workspace (issue #10). Grants that work: a permissions.allow rule matching the target — write_file(<dir>), a recursive prefix, in ~/.gemini/antigravity-cli/settings.json — which needs no flag; --mode accept-edits on agy 1.5.7+ (workspace write_file only, no terminal; denied on 1.1.13–1.5.6); or --yolo, which auto-approves ALL tools. Verify with agy-doctor and git status." >&2 ;;
+      echo "agy-delegate: note: this looks like a write task and no explicit write grant (--yolo, --mode auto, or on agy 1.5.7+ --mode accept-edits) is set. Behavior depends on agy version and environment: on agy 1.5.7+ with an active OS terminal sandbox, default Auto mode edits workspace files and runs vetted/sandboxed commands (plus outside-workspace reads on 1.5.14+ and outside-workspace VCS-repo or additive writes on 1.5.16+), whereas on agy < 1.5.7 or without Auto mode ungranted writes are denied (issue #10). Pass --read-only for strict workspace read-only runs; for explicit grants use permissions.allow write_file(<dir>) in ~/.gemini/antigravity-cli/settings.json, --mode accept-edits (agy 1.5.7+, workspace write_file only, no terminal), --mode auto, or --yolo (all tools; 25m timeout). Verify with agy-doctor and git status." >&2 ;;
   esac
   shopt -u nocasematch
 fi
@@ -641,9 +1013,9 @@ for d in "${ADD_DIRS[@]:-}"; do [ -n "$d" ] && ARGS+=(--add-dir "$d"); done
 
 # Ephemeral session settings (`--settings`, agy >= 1.4.10):
 # - Explicit `--settings <json>` wins; errors clearly if the installed agy lacks `--settings`.
-# - `--read-only` (`--allow-url`) injects `toolPermission="request-review"` + `agentMode=""`
-#   when agy supports `--settings`; on agy < 1.4.10 (before 1.5.7 default Auto mode existed),
-#   omit `--settings` cleanly and NEVER inject `--mode plan`.
+# - `--read-only` (`--allow-url`) injects `toolPermission="request-review"` + `agentMode=""` +
+#   `allowNonWorkspaceAccess=false` when agy supports `--settings`; on agy < 1.4.10 (before 1.5.7
+#   default Auto mode existed), omit `--settings` cleanly and NEVER inject `--mode plan`.
 if [ -n "$CUSTOM_SETTINGS" ]; then
   if [ "$PRINT_CMD" -eq 1 ]; then
     ARGS+=(--settings "$CUSTOM_SETTINGS")
@@ -656,14 +1028,16 @@ if [ -n "$CUSTOM_SETTINGS" ]; then
 elif [ "$READ_ONLY" -eq 1 ]; then
   # Under `toolPermission: "request-review"`, agy auto-grants `read_file(<wsPath>)` for cwd
   # and every `--add-dir` (`PermissionGrantsFor`), while `read_file(*)` would match `*` across
-  # the entire host filesystem (`CoversPath`). On Gemini Enterprise / Gateway accounts running
-  # Permissions V1 (`!PermissionsV2`), `ApplySettingsToConfig` also appends `write_file(<wsPath>)`
-  # into `effectiveGrants.Allow` — add `"ask":["write_file(*)","command(*)"]` (`Ask > Allow`) so
-  # headless mode soft-denies both workspace writes and shell commands across V1 and V2 alike.
+  # the entire host filesystem (`CoversPath`), and `allowNonWorkspaceAccess: false` prevents a
+  # user's persisted `allowNonWorkspaceAccess: true` in settings.json from leaking outside reads.
+  # On Gemini Enterprise / Gateway accounts running Permissions V1 (`!PermissionsV2`),
+  # `ApplySettingsToConfig` also appends `write_file(<wsPath>)` into `effectiveGrants.Allow` —
+  # add `"ask":["write_file(*)","command(*)"]` (`Ask > Allow`) so headless mode soft-denies both
+  # workspace writes (plus 1.5.16+ outside-workspace VCS/additive writes) and shell commands.
   if [ "$ALLOW_URL" -eq 1 ]; then
-    RO_SETTINGS='{"agentMode":"","toolPermission":"request-review","permissions":{"allow":["read_url(*)"],"ask":["write_file(*)","command(*)"]}}'
+    RO_SETTINGS='{"agentMode":"","allowNonWorkspaceAccess":false,"toolPermission":"request-review","permissions":{"allow":["read_url(*)"],"ask":["write_file(*)","command(*)"]}}'
   else
-    RO_SETTINGS='{"agentMode":"","toolPermission":"request-review","permissions":{"allow":[],"ask":["write_file(*)","command(*)"]}}'
+    RO_SETTINGS='{"agentMode":"","allowNonWorkspaceAccess":false,"toolPermission":"request-review","permissions":{"allow":[],"ask":["write_file(*)","command(*)"]}}'
   fi
   if [ "$PRINT_CMD" -eq 1 ]; then
     ARGS+=(--settings "$RO_SETTINGS")
@@ -770,7 +1144,15 @@ raw_fb_cands=()
 case "$USAGE_TIER" in
   pro)
     if [ -z "${CLAUDE_PLUGIN_OPTION_TIER_PRO:-}" ]; then
-      raw_fb_cands=("Gemini 4 Argon (High)" "Gemini 3.1 Pro" "Gemini 3.1 Pro (High)" "Gemini 3.1 Pro (Low)" "Gemini 4 Hydrogen (High)" "Gemini 3.8 Flash (High)")
+      raw_fb_cands=("Gemini 4 Carbon (High)" "Gemini 4 Argon (High)" "Gemini 3.1 Pro" "Gemini 3.1 Pro (High)" "Gemini 3.1 Pro (Low)" "Gemini 4 Hydrogen (High)" "Gemini 3.8 Flash (High)")
+    fi ;;
+  neon)
+    if [ -z "${CLAUDE_PLUGIN_OPTION_TIER_NEON:-}" ]; then
+      raw_fb_cands=("Gemini 4 Carbon (High)" "Gemini 4 Argon (High)" "Gemini 3.1 Pro" "Gemini 3.1 Pro (High)" "Gemini 3.1 Pro (Low)" "Gemini 4 Hydrogen (High)" "Gemini 3.8 Flash (High)")
+    fi ;;
+  carbon)
+    if [ -z "${CLAUDE_PLUGIN_OPTION_TIER_CARBON:-}" ]; then
+      raw_fb_cands=("Gemini 4 Neon (High)" "Gemini 4 Argon (High)" "Gemini 3.1 Pro" "Gemini 3.1 Pro (High)" "Gemini 3.1 Pro (Low)" "Gemini 4 Hydrogen (High)" "Gemini 3.8 Flash (High)")
     fi ;;
   flash)
     if [ -z "${CLAUDE_PLUGIN_OPTION_TIER_FLASH:-}" ]; then
@@ -813,6 +1195,11 @@ if [ "${#BASE_FALLBACKS[@]}" -gt 0 ]; then
     done
     echo "agy-delegate: $USAGE_TIER fell back to $MODEL (cached; $PRIMARY_MODEL not on this plan)" >&2
   fi
+fi
+
+PRE_RUN_CACHE_KEY=""
+if [ "${#BASE_FALLBACKS[@]}" -gt 0 ] && tier_cache_enabled; then
+  PRE_RUN_CACHE_KEY="$(tier_cache_key)"
 fi
 
 while :; do
@@ -971,8 +1358,10 @@ $raw_avail_blob"
   break
 done
 
-# Persist or refresh warm fallback cache once a tier run succeeds.
-if [ "$RC" -eq 0 ] && [ "${#BASE_FALLBACKS[@]}" -gt 0 ]; then
+# Persist or refresh warm fallback cache once a tier run succeeds, unless `agy`'s
+# background auto-updater replaced the binary mid-run (so an old binary's fallback
+# never poisons the newly installed binary's stat fingerprint).
+if [ "$RC" -eq 0 ] && [ "${#BASE_FALLBACKS[@]}" -gt 0 ] && [ -n "$PRE_RUN_CACHE_KEY" ] && [ "$(tier_cache_key)" = "$PRE_RUN_CACHE_KEY" ]; then
   if [ "$MODEL" != "$PRIMARY_MODEL" ]; then
     tier_cache_put "$CACHE_SLOT" "$MODEL"
   elif [ "$USED_CACHED_FALLBACK" -eq 1 ]; then
@@ -1043,11 +1432,18 @@ if [ $RC -ne 0 ]; then
   blob="$(cat "$ERR" 2>/dev/null)"
   [ -n "$JSON_ERROR" ] && blob="$JSON_ERROR
 $blob"
+  if cli_flag_error_blob "$blob" "$RC"; then
+    echo "agy-delegate: agy rejected a CLI flag or option value (check --settings, --json-schema, or agy --help)." >&2
+    signal CLI_FLAG_ERROR "agy rejected a CLI flag or option value (exit $RC)"
+    exit 16
+  fi
   shopt -s nocasematch
   case "$blob" in
     *"user denied permission"*|*"permission check failed"*|*"auto-denied"*|\
-    *"permission that headless"*|*"dangerously-skip-permissions"*)
-      shopt -u nocasematch; permission_denied shown ;;
+    *"permission that headless"*|*"re-run with --dangerously-skip-permissions"*)
+      shopt -u nocasematch
+      [ -z "$DENIED_ACTIONS" ] && DENIED_ACTIONS="$(extract_denied_actions "$blob")"
+      permission_denied shown ;;
   esac
   shopt -u nocasematch
   if model_unavailable_blob "$blob"; then
@@ -1056,14 +1452,21 @@ $blob"
   fi
   shopt -s nocasematch
   case "$blob" in
-    *quota*|*"rate limit"*|*"resource exhausted"*|*"credits balance is too low"*|\
-    *"insufficient credits"*|*"spend cap"*|*"spend cap breached"*|*monetization_denied*|\
-    *"individual quota reached"*|*"ai.studio/spend"*|*"billing#prepay"*)
-      shopt -u nocasematch; signal QUOTA_EXHAUSTED "agy quota / rate limit / spend cap"; exit 10 ;;
+    *"violation of terms of service"*|*"terms of service violation"*)
+      shopt -u nocasematch
+      echo "agy-delegate: blocked by Antigravity Terms of Service (HTTP 403; https://antigravity.google/terms §6, https://antigravity.google/docs/faq). Suspensions apply only to Antigravity access with an appeal path for re-enablement (no impact on your broader Google account). Verify you are running an unmodified \`agy\` binary without credential extraction or proxying, use the appeal path if needed, or switch to a Google Cloud project ('2. Use a Google Cloud project'), Vertex AI ADC (AGY_ADC_AUTH=true), or a Gemini API key ({\"modelProvider\":\"gemini\"} + GEMINI_API_KEY)." >&2
+      signal TOS_BLOCKED "Antigravity Terms of Service 403 — Antigravity access restricted (appeal path available; no impact on broader Google account)"
+      exit 11 ;;
+    *quota*|*"rate limit"*|*"resource exhausted"*|*resource_exhausted*|\
+    *"prepaid balance is insufficient"*|*"prepaid wallet"*|*prepaid_balance_exhausted*|\
+    *"credits balance is too low"*|*"insufficient credits"*|*"spend cap"*|\
+    *"spend cap breached"*|*monetization_denied*|*"individual quota reached"*|\
+    *"ai.studio/spend"*|*"billing#prepay"*)
+      shopt -u nocasematch; signal QUOTA_EXHAUSTED "agy quota / rate limit / spend cap / prepaid balance"; exit 10 ;;
     *unauthenticated*|*unauthorized*|*"sign in"*|*"please authenticate"*|*reauth*|\
     *"gemini_api_key environment variable is not set"*|*"authentication required"*)
-      shopt -u nocasematch; signal AUTH_REQUIRED "agy not authenticated — run \`agy\` or \`agy acp --login\` (or set GEMINI_API_KEY)"; exit 11 ;;
-    *"timed out"*|*"deadline exceeded"*|*"print-timeout"*|*"timeout waiting for cascade"*)
+      shopt -u nocasematch; signal AUTH_REQUIRED "agy not authenticated — run \`agy\` to sign in (or choose '2. Use a Google Cloud project'), set AGY_ADC_AUTH=true, or set modelProvider:gemini + GEMINI_API_KEY"; exit 11 ;;
+    *"timed out"*|*"deadline exceeded"*|*"--print-timeout expired"*|*"timeout waiting for cascade"*)
       shopt -u nocasematch; signal TIMEOUT "agy print-timeout / deadline exceeded"; exit 12 ;;
   esac
   shopt -u nocasematch
@@ -1074,8 +1477,9 @@ if [[ "$OUT" != *[!$' \t\n\r']* ]]; then
   eblob="$(cat "$ERR" 2>/dev/null)"
   shopt -s nocasematch
   case "$eblob" in
-    *"auto-denied"*|*"permissions.allow"*|*"permission that headless"*|*"dangerously-skip-permissions"*)
+    *"auto-denied"*|*"permissions.allow"*|*"permission that headless"*|*"re-run with --dangerously-skip-permissions"*)
       shopt -u nocasematch
+      [ -z "$DENIED_ACTIONS" ] && DENIED_ACTIONS="$(extract_denied_actions "$eblob")"
       permission_denied ;;
   esac
   shopt -u nocasematch

@@ -6,7 +6,7 @@
 # synchronously there instead; there is no later turn to collect the result.)
 #
 # Usage:
-#   agy-job.sh start  [agy-delegate options] "task"   # -> prints a JOB_ID, returns now
+#   agy-job.sh start  [agy-delegate options] "task"   # -> prints a JOB_ID, returns now (or exits 11 synchronously if AGY_BLOCK_CONSUMER_OAUTH=1 blocks Consumer OAuth)
 #   agy-job.sh list                                    # jobs started from this dir
 #   agy-job.sh status <id>                             # running | done(rc) | failed | cancelled
 #   agy-job.sh result <id>                             # print stdout (+rc) when finished
@@ -15,9 +15,23 @@
 # Jobs live under ${ANTIGRAVITY_JOBS:-~/.antigravity-jobs}/<id>/ (out, err, rc, cancelled, meta).
 #
 set -uo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
+_src="$0"; _i=0
+while [ -L "$_src" ] && [ "$_i" -lt 40 ]; do
+  _i=$((_i + 1))
+  _dir="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+  _src="$(readlink -- "$_src")" || exit 1
+  case "$_src" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) _src="$_dir/$_src" ;; esac
+done
+if [ -L "$_src" ]; then
+  echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+  exit 1
+fi
+HERE="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+unset _src _dir _i
 DELEGATE="${AGY_DELEGATE:-$HERE/agy-delegate.sh}"
 REG="${ANTIGRAVITY_JOBS:-$HOME/.antigravity-jobs}"
+# shellcheck source=lib/auth-check.sh
+. "$HERE/lib/auth-check.sh"
 
 die() { echo "agy-job: $*" >&2; exit 1; }
 
@@ -201,17 +215,19 @@ abort_cancel() {
 rc_label() {
   case "$1" in
     0)  echo 'ok' ;;
+    1)  echo 'USAGE error — check delegate flags' ;;
     2)  echo 'agy failed' ;;
     3)  echo 'empty output' ;;
     4)  echo 'VERIFY failed — tests still red after the allowed fix-ups (agy-handoff)' ;;
     6)  echo 'TESTS modified — a protected --tests file was edited by the executor (agy-handoff)' ;;
-    10) echo 'QUOTA — retry later with --continue' ;;
-    11) echo 'AUTH required — run `agy` once interactively' ;;
+    10) echo 'QUOTA / prepaid balance — retry later with --continue' ;;
+    11) echo 'AUTH / policy blocked (exit 11) — check agy sign-in (Google Cloud / AGY_ADC_AUTH=true / modelProvider:"gemini" + GEMINI_API_KEY), AGY_BLOCK_CONSUMER_OAUTH=1 policy, or Antigravity Terms' ;;
     12) echo 'TIMEOUT — raise --timeout or narrow scope (agy 1.1.28+: the PARTIAL reply is in the output, rc 0 on 1.1.28–1.4.x / rc 3 on 1.5.0+; --continue resumes the conversation)' ;;
     13) echo 'agy MISSING — install the Antigravity CLI' ;;
     14) echo 'MODEL unavailable — check `agy models` / tier remap' ;;
     # Both denial shapes: the soft deny (agy 1.1.3+, and again from 1.1.20) and 1.1.13's hard error.
-    15) echo 'PERMISSION denied (soft on 1.1.3+, a hard error by 1.1.13, soft again from 1.1.20; named in denied_actions since 1.1.27; policy_blocked under --yolo on 1.5.2+) — add a permissions.allow rule, pass --yolo, or check admin policy' ;;
+    15) echo 'PERMISSION denied (soft on 1.1.3+, a hard error by 1.1.13, soft again from 1.1.20; named in denied_actions since 1.1.27; policy_blocked under --yolo on 1.5.2+) — add a permissions.allow rule, pass --approve <kinds> (ACP) or --yolo, or check admin policy' ;;
+    16) echo 'CLI flag/option rejected by agy (CLI_FLAG_ERROR) — check --settings / --json-schema / agy --help' ;;
     *)  echo 'error' ;;
   esac
 }
@@ -221,6 +237,41 @@ case "$cmd" in
   start)
     [ $# -ge 1 ] || die "start needs delegate args, e.g.  start --tier pro \"task\""
     [ -x "$DELEGATE" ] || die "delegate not executable: $DELEGATE"
+    # Optional synchronous pre-flight Consumer OAuth policy guard (active when
+    # AGY_BLOCK_CONSUMER_OAUTH=1) before creating a job dir or backgrounding
+    # (skips --print-command / -h / --help; mirrors scripts/agy-delegate.sh's
+    # option table and is pinned in lockstep against it by tests/run-tests.sh; --read-only
+    # rejects explicit --settings in agy-delegate so no synthetic settings modeling is needed).
+    job_settings="" job_model="" job_print_cmd=0 _prev_opt=""
+    for _arg in "$@"; do
+      if [ -n "$_prev_opt" ]; then
+        case "$_prev_opt" in
+          --settings) job_settings="$_arg" ;;
+          -m|--model) job_model="$_arg" ;;
+        esac
+        _prev_opt=""
+        continue
+      fi
+      case "$_arg" in
+        --settings)           _prev_opt="--settings" ;;
+        --settings=*)         job_settings="${_arg#*=}" ;;
+        -m|--model)           _prev_opt="--model" ;;
+        -t|--tier|-e|--effort|-d|--dir|--add-dir|--timeout|--json-schema|--mode|-r|--resume|--conversation|--transport|--approve)
+                              _prev_opt="$_arg" ;;
+        --dir=*|--add-dir=*|--json-schema=*|--resume=*|--conversation=*)
+                              ;;
+        --print-command|-h|--help)
+                              job_print_cmd=1 ;;
+        --read-only|--allow-url|--yolo|--sandbox|--digest|-c|--continue|--allow-slash-commands|-)
+                              ;;
+        --)                   break ;;
+        -*)                   ;;
+        *)                    break ;;
+      esac
+    done
+    if [ "$job_print_cmd" -ne 1 ]; then
+      agy_guard_consumer_oauth "agy-job" "$job_settings" "$job_model" || exit $?
+    fi
     id="$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}"
     jd="$REG/$id"; mkdir -p "$jd"
     { echo "id=$id"; echo "cwd=$PWD"; echo "started=$(date -u +%FT%TZ 2>/dev/null || date)";

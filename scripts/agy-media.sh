@@ -35,11 +35,23 @@
 #
 # Exit codes: 0 ok | 1 usage | 4 file not found | 5 unsupported format (convert first)
 #             | otherwise the agy-delegate exit code (2 failed · 3 empty · 10 quota ·
-#               11 auth · 12 timeout · 13 agy missing · 14 model · 15 permission)
+#               11 auth · 12 timeout · 13 agy missing · 14 model · 15 permission · 16 cli flag)
 #
 set -uo pipefail
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
+_src="$0"; _i=0
+while [ -L "$_src" ] && [ "$_i" -lt 40 ]; do
+  _i=$((_i + 1))
+  _dir="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+  _src="$(readlink -- "$_src")" || exit 1
+  case "$_src" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;; *) _src="$_dir/$_src" ;; esac
+done
+if [ -L "$_src" ]; then
+  echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+  exit 1
+fi
+HERE="$(CDPATH='' cd -P -- "$(dirname -- "$_src")" && pwd)" || exit 1
+unset _src _dir _i
 DELEGATE="${AGY_DELEGATE:-$HERE/agy-delegate.sh}"
 
 FILE=""; FOCUS=""; OUT=""; TIER="pro"; TIMEOUT="15m"; CONVERT=0; PRINT_CMD=0
